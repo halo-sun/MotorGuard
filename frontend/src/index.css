@@ -1,0 +1,136 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* BMW M design system — near-black canvas, white type, M tricolor signature */
+  --mg-bg: 0 0 0;
+  --mg-panel: 26 26 26;
+  --mg-panel-alt: 13 13 13;
+  --mg-line: 60 60 60;
+  --mg-ink: 255 255 255;
+  --mg-muted: 126 126 126;
+  --mg-accent: 255 255 255;
+  --mg-normal: 15 163 54;
+  --mg-warning: 244 180 0;
+  --mg-critical: 226 39 24;
+
+  --mg-m-light: 0 102 177;
+  --mg-m-dark: 28 105 212;
+  --mg-m-red: 226 39 24;
+}
+
+html.light {
+  --mg-bg: 255 255 255;
+  --mg-panel: 245 245 245;
+  --mg-panel-alt: 250 250 250;
+  --mg-line: 214 214 214;
+  --mg-ink: 0 0 0;
+  --mg-muted: 102 102 102;
+  --mg-accent: 0 0 0;
+  --mg-normal: 15 140 54;
+  --mg-warning: 168 118 0;
+  --mg-critical: 198 30 20;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  @apply bg-bg text-ink font-sans antialiased;
+  font-weight: 300;
+  font-feature-settings: 'cv02', 'cv03', 'tnum';
+}
+
+::selection {
+  background: rgb(var(--mg-ink));
+  color: rgb(var(--mg-bg));
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--mg-line)) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgb(var(--mg-line));
+  border-radius: 0;
+}
+
+/* M tricolor signature stripe — brand marker, never an action surface */
+.m-stripe {
+  background-image: linear-gradient(
+    90deg,
+    rgb(var(--mg-m-light)) 0 33.34%,
+    rgb(var(--mg-m-dark)) 33.34% 66.67%,
+    rgb(var(--mg-m-red)) 66.67% 100%
+  );
+}
+
+.m-stripe-v {
+  background-image: linear-gradient(
+    180deg,
+    rgb(var(--mg-m-light)) 0 33.34%,
+    rgb(var(--mg-m-dark)) 33.34% 66.67%,
+    rgb(var(--mg-m-red)) 66.67% 100%
+  );
+}
+
+.display {
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: -0.01em;
+  line-height: 1.02;
+}
+
+.grid-lines {
+  background-image:
+    linear-gradient(to right, rgb(var(--mg-line) / 0.25) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(var(--mg-line) / 0.25) 1px, transparent 1px);
+  background-size: 64px 64px;
+}
+
+.focus-ring {
+  @apply outline-none ring-offset-2 ring-offset-bg focus-visible:ring-2 focus-visible:ring-accent;
+}
+
+@layer components {
+  .panel {
+    @apply border border-line bg-panel;
+  }
+
+  .label {
+    @apply block text-[10px] font-bold uppercase tracking-[0.16em] text-muted;
+  }
+
+  .field {
+    @apply h-12 w-full border border-line bg-panelAlt px-4 text-sm text-ink placeholder:text-muted/70 focus-ring;
+    font-weight: 300;
+  }
+
+  .field:focus-visible {
+    border-color: rgb(var(--mg-ink));
+  }
+
+  .th {
+    @apply px-3 py-3 text-left text-[10px] font-bold uppercase tracking-[0.16em] text-muted;
+  }
+
+  .td {
+    @apply px-3 py-3 text-sm text-ink/90;
+    font-weight: 300;
+  }
+
+  .spec-value {
+    @apply text-[28px] leading-none tracking-tight;
+    font-weight: 700;
+  }
+}

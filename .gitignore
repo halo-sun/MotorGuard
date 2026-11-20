@@ -1,0 +1,42 @@
+node_modules/
+dist/
+build/
+coverage/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Agent/tooling metadata and chat attachments
+.freebuff/
+.cloud-attachments/
+
+# Local database files
+backend/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Test and tool caches
+.vitest/
+.cache/
+*.tsbuildinfo
+
+# Firmware credentials
+firmware/esp32/secrets.h
