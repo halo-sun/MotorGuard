@@ -204,15 +204,91 @@ never break telemetry ingestion.
 | Charts empty | No telemetry in range — start the simulation or send ESP32 data |
 | SQLite experimental warning | Expected on Node 22; not an error |
 
-## 15. Deployment guidance
+## 15. Deployment
 
-- Run the backend behind a TLS-terminating reverse proxy (Nginx/Caddy) and set `CORS_ORIGINS` to the
-  real origin.
+### Topology
+
+| Piece | Runs on | Why |
+| --- | --- | --- |
+| `frontend/` | Vercel (static) | Vite build output plus SPA rewrites |
+| `backend/` | A host with a persistent disk | Express + `node:sqlite` + long-lived Socket.IO |
+
+Vercel serves the SPA only. Its serverless runtime cannot host this backend: there is no persistent
+filesystem for the SQLite file and no WebSocket upgrade support. The SPA therefore calls the backend
+directly over HTTPS/WSS, so the backend must allow the Vercel origin through `CORS_ORIGINS`.
+
+### Vercel project
+
+The repository-root `vercel.json` is already configured for the monorepo:
+
+| Setting | Value |
+| --- | --- |
+| Root Directory | repository root (`.`) — not `frontend/` |
+| Framework | Vite (from `vercel.json`) |
+| Install Command | `npm ci` |
+| Build Command | `npm run build -w frontend` |
+| Output Directory | `frontend/dist` |
+| Node.js | 22.x (`engines` requires ≥ 22.5) |
+
+The catch-all rewrite sends any path without a matching file to `index.html`, so deep links such as
+`/events/12` survive a refresh. If an `/api` rewrite is added later, it must come before that rule.
+
+### Frontend build variables
+
+Vite inlines these into the bundle at build time. Set them for Production and Preview in the Vercel
+project, then redeploy — editing them afterwards has no effect until a new build runs.
+
+| Variable | Example | Purpose |
+| --- | --- | --- |
+| `VITE_API_URL` | `https://api.motorguard.example` | REST and CSV origin, no trailing slash |
+| `VITE_SOCKET_URL` | `https://api.motorguard.example` | Socket.IO origin, no trailing slash |
+
+Leaving them empty makes the app call its own origin, which only works behind a reverse proxy
+(`npm run dev` relies on the Vite proxy for exactly that). `frontend/.env.example` lists both for
+local builds against a remote backend.
+
+### Backend CORS
+
+`CORS_ORIGINS` is an exact-match allowlist shared by the REST API and Socket.IO:
+
+```bash
+CORS_ORIGINS=https://motorguard.vercel.app,https://dashboard.example.com
+```
+
+List every deployed frontend origin (production, preview deployments, custom domain), comma-separated,
+with no wildcards, paths or trailing slashes. Requests without an `Origin` header — curl, the ESP32 —
+are always allowed.
+
+### Backend hosting options
+
+| Option | Notes |
+| --- | --- |
+| VPS with Nginx/Caddy + systemd | Full control; TLS and WebSocket proxying are straightforward |
+| Render or Railway | Mount a persistent disk for `DATABASE_PATH`; free tiers sleep |
+| Fly.io | Attach a volume for the SQLite file |
+| Docker anywhere | `npm run build -w backend` then `npm start`, port from `PORT` |
+
+Every host needs Node ≥ 22.5, a writable directory for the SQLite file (`DATABASE_PATH`, for example
+`/data/motorguard.db` on a mounted volume), the backend variables from `.env.example`, and public
+HTTPS/WSS. Browsers block mixed content, so an `https://` frontend cannot call an `http://` API.
+
+### Optional same-origin API
+
+To keep REST calls same-origin, add this rewrite above the SPA fallback and leave `VITE_API_URL` empty:
+
+```json
+{ "source": "/api/(.*)", "destination": "https://api.motorguard.example/api/$1" }
+```
+
+Socket.IO still needs `VITE_SOCKET_URL` pointing at the backend: Vercel rewrites and serverless
+functions do not carry WebSocket upgrades.
+
+### Operational notes
+
 - Use a strong `JWT_SECRET`, a unique `ADMIN_PASSWORD` and rotate device secrets after provisioning.
 - Back up the SQLite file (plus `-wal`/`-shm` when live) or use SQLite's online backup API.
-- Put the built frontend (`frontend/dist`) on a static host or serve it from the same origin as the API.
 - Keep `.env`, `secrets.h`, database files and logs out of version control (already covered by `.gitignore`).
-- The API is HTTP-only by design for LAN development; terminate TLS before exposing it beyond a trusted network.
+- Terminate TLS before exposing the API beyond a trusted network; the API is HTTP-only by design for LAN use.
 
 ## Verification performed
 
