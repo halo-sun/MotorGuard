@@ -81,7 +81,7 @@ export function DevicesPage() {
   });
 
   const test = useMutation({
-    mutationFn: () => api.testTelemetry(testDevice!.id, testValue.trim() ? { vibrationValue: Number(testValue) } : {}),
+    mutationFn: () => api.testTelemetry(testDevice!.id, { vibrationValue: testValue ? Number(testValue) : 0 }),
     onSuccess: () => { setTestDevice(null); setTestValue(''); setError(null); refresh(); },
     onError: (err) => onError(err, 'Test telemetry failed.'),
   });

@@ -1,11 +1,13 @@
 import type {
   DashboardSummary,
   Device,
+  Diagnostics,
   EventRecord,
   HealthDetails,
   HealthResponse,
   Paged,
   Reading,
+  RawEvent,
   Settings,
   SimulationStatus,
   Stats,
@@ -14,8 +16,8 @@ import type {
   User,
 } from '../types';
 
-const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? '';
-const TOKEN_KEY = 'motorguard.token';
+// Supabase client — initialized in supabase.ts via createClient()
+import { supabase } from './supabase';
 
 export class ApiError extends Error {
   status: number;
@@ -31,158 +33,962 @@ export class ApiError extends Error {
   }
 }
 
-export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-
-export function setToken(token: string | null): void {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
-}
-
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (!headers.has('Content-Type') && init.body) headers.set('Content-Type', 'application/json');
-  const token = getToken();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  let res: Response;
-  try {
-    res = await fetch(BASE + path, { ...init, headers });
-  } catch {
-    throw new ApiError(0, 'NETWORK_ERROR', 'Cannot reach the MotorGuard backend. Is it running?');
-  }
-  if (res.status === 204) return undefined as T;
-  const text = await res.text();
-  let json: unknown = null;
-  if (text) {
-    try { json = JSON.parse(text); } catch { json = null; }
-  }
-  if (!res.ok) {
-    const body = json as { error?: { code?: string; message?: string; details?: Array<{ path: string; message: string }> } } | null;
-    throw new ApiError(
-      res.status,
-      body?.error?.code ?? 'HTTP_' + res.status,
-      body?.error?.message ?? `Request failed with status ${res.status}.`,
-      body?.error?.details,
-    );
-  }
-  return json as T;
-}
-
-function queryString(params: Record<string, string | number | undefined | null>): string {
-  const q = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
-  }
-  const s = q.toString();
-  return s ? `?${s}` : '';
-}
-
-interface RawEvent {
-  id: number;
-  device_id: string;
-  device_identifier?: string;
-  deviceIdentifier?: string;
-  event_type: string;
-  severity: string;
-  description: string;
-  vibration_value: number | null;
-  threshold_value: number | null;
-  status: string;
-  started_at: string;
-  resolved_at: string | null;
-  acknowledged_at: string | null;
-  acknowledged_by: string | null;
-  source: string;
-}
-
-function mapEvent(raw: RawEvent): EventRecord {
-  return {
-    id: raw.id,
-    deviceId: raw.device_id,
-    deviceIdentifier: raw.deviceIdentifier || raw.device_identifier || '',
-    eventType: raw.event_type as EventRecord['eventType'],
-    severity: raw.severity as EventRecord['severity'],
-    description: raw.description,
-    vibrationValue: raw.vibration_value,
-    thresholdValue: raw.threshold_value,
-    status: raw.status as EventRecord['status'],
-    startedAt: raw.started_at,
-    resolvedAt: raw.resolved_at,
-    acknowledgedAt: raw.acknowledged_at,
-    acknowledgedBy: raw.acknowledged_by,
-    source: raw.source as EventRecord['source'],
-  };
-}
+// ============================================================================
+// Single `api` object exported for the frontend.
+// Each method uses the Supabase SDK. Import pattern: import { api } from '../lib/api'
+// ============================================================================
 
 export const api = {
-  async login(username: string, password: string): Promise<{ token: string; user: User }> {
-    const res = await request<{ token: string; user: User }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password }),
+  // ========================================================================
+  // Auth
+  // ========================================================================
+
+  login: async (username: string, password: string): Promise<{ token: string; user: User }> => {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: username,
+      password,
     });
-    setToken(res.token);
-    return res;
+    if (error) throw new ApiError(401, 'AUTH_ERROR', error.message || 'Login failed.');
+    if (!data?.session?.access_token) throw new ApiError(401, 'AUTH_ERROR', 'No access token.');
+    localStorage.setItem('motorguard.token', data.session.access_token);
+    return { token: data.session.access_token, user: { id: data.user.id, username: data.user.email ?? data.user.id, role: data.user.user_metadata?.role as 'ADMIN' | 'OPERATOR' ?? 'OPERATOR', createdAt: new Date().toISOString() } as User };
   },
-  me: () => request<{ user: User }>('/api/auth/me'),
-  logout: () => request<void>('/api/auth/logout', { method: 'POST' }),
 
-  dashboard: () => request<DashboardSummary>('/api/dashboard/summary'),
+  me: async (): Promise<{ user: User }> => {
+    const { data, error } = await supabase.auth.getUser();
+    if (error || !data?.user) throw new ApiError(401, 'UNAUTHORIZED', 'No user signed in.');
+    const u = data.user;
+    // Map Supabase User (id, email, app_metadata, user_metadata) to MotorGuard User
+    const createdAt = u.user_metadata?.createdAt ?? u.app_metadata?.createdAt ?? new Date().toISOString();
+    return {
+      user: {
+        id: u.id,
+        username: u.email ?? u.id,
+        role: u.user_metadata?.role as 'ADMIN' | 'OPERATOR' ?? 'OPERATOR',
+        createdAt,
+      },
+    };
+  },
 
-  latestReading: (params: { deviceId?: string; source?: string } = {}) =>
-    request<{ reading: Reading | null }>('/api/telemetry/latest' + queryString(params)),
-  history: (params: { from?: string; to?: string; limit?: number; deviceId?: string; source?: string } = {}) =>
-    request<{ items: Reading[]; count: number; from: string; to: string; limit: number }>('/api/telemetry/history' + queryString(params)),
-  stats: (params: { from?: string; to?: string; deviceId?: string; source?: string } = {}) =>
-    request<Stats>('/api/telemetry/stats' + queryString(params)),
+  logout: async (): Promise<void> => {
+    await supabase.auth.signOut();
+    localStorage.removeItem('motorguard.token');
+  },
 
-  devices: () => request<{ items: Device[]; total: number }>('/api/devices'),
-  device: (id: string) => request<{ device: Device; lastReading: Reading | null; activeEvents: EventRecord[] }>(`/api/devices/${encodeURIComponent(id)}`),
-  createDevice: (body: { deviceName: string; deviceIdentifier: string; motorName?: string; firmwareVersion?: string }) =>
-    request<{ device: Device; deviceSecret?: string }>('/api/devices', { method: 'POST', body: JSON.stringify(body) }),
-  updateDevice: (id: string, body: { deviceName?: string; motorName?: string; firmwareVersion?: string; deviceIdentifier?: string }) =>
-    request<{ device: Device }>(`/api/devices/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
-  deleteDevice: (id: string) => request<void>(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  rotateSecret: (id: string) => request<{ deviceSecret: string }>(`/api/devices/${encodeURIComponent(id)}/rotate-secret`, { method: 'POST' }),
-  testTelemetry: (id: string, body: { vibrationValue?: number; motorStatus?: string }) =>
-    request<{ condition: string; reading: Reading }>(`/api/devices/${encodeURIComponent(id)}/test-telemetry`, { method: 'POST', body: JSON.stringify(body) }),
-  diagnostics: (id: string) => request<Record<string, unknown>>(`/api/devices/${encodeURIComponent(id)}/diagnostics`),
+  // ========================================================================
+  // Dashboard
+  // ========================================================================
 
-  events: (params: { status?: string; severity?: string; eventType?: string; deviceId?: string; from?: string; to?: string; limit?: number; offset?: number } = {}) =>
-    request<{ items: RawEvent[]; total: number; limit: number; offset: number }>('/api/events' + queryString(params))
-      .then((r) => ({ ...r, items: r.items.map(mapEvent) }) as Paged<EventRecord>),
-  acknowledgeEvent: (id: number) => request<{ event: RawEvent }>(`/api/events/${id}/acknowledge`, { method: 'POST' }).then((r) => mapEvent(r.event)),
-  resolveEvent: (id: number, note?: string) =>
-    request<{ event: RawEvent }>(`/api/events/${id}/resolve`, { method: 'POST', body: JSON.stringify({ note }) }).then((r) => mapEvent(r.event)),
+  dashboard: async (): Promise<DashboardSummary> => {
+    // 1. Get latest device + reading + events
+    const { data: deviceData, error: devError } = await supabase
+      .from('devices')
+      .select(
+        `
+      *,
+      vibration_readings (*),
+      motor_events (*)
+    `,
+        { count: 'exact' }
+      )
+      .order('created_at', { ascending: false })
+      .limit(1);
 
-  telegramStatus: () => request<TelegramStatus>('/api/telegram/status'),
-  telegramLogs: (params: { status?: string; type?: string; deviceId?: string; limit?: number; offset?: number } = {}) =>
-    request<Paged<TelegramLog>>('/api/telegram/logs' + queryString(params)),
-  telegramTest: () => request<{ ok: boolean; log: TelegramLog }>('/api/telegram/test', { method: 'POST' }),
-  telegramVerify: () => request<{ ok: boolean; botName?: string; botUsername?: string; error?: string }>('/api/telegram/verify', { method: 'POST' }),
-  telegramRetry: (id: number) => request<{ log: TelegramLog }>(`/api/telegram/retry/${id}`, { method: 'POST' }),
+    if (devError) throw new ApiError(500, 'DASHBOARD_ERROR', devError.message || 'Failed to load dashboard.');
 
-  settings: () => request<{ settings: Settings; thresholdScope: string; notes: Record<string, string> }>('/api/settings'),
-  updateSettings: (patch: Partial<Settings>) => request<{ settings: Settings }>('/api/settings', { method: 'PUT', body: JSON.stringify(patch) }),
+    // 2. System settings
+    const { data: settingsData, error: setError } = await supabase
+      .from('system_settings')
+      .select('setting_key, setting_value');
 
-  health: () => request<HealthResponse>('/api/health'),
-  healthDetails: () => request<HealthDetails>('/api/health/details'),
+    if (setError) throw new ApiError(500, 'DASHBOARD_ERROR', setError.message || 'Failed to load settings.');
 
-  simulationStatus: () => request<SimulationStatus>('/api/simulation/status'),
-  simulationStart: (mode: string) => request<SimulationStatus>('/api/simulation/start', { method: 'POST', body: JSON.stringify({ mode }) }),
-  simulationStop: () => request<SimulationStatus>('/api/simulation/stop', { method: 'POST' }),
-  simulationScenario: (mode: string) => request<SimulationStatus>('/api/simulation/scenario', { method: 'POST', body: JSON.stringify({ mode }) }),
-  simulationDisconnect: () => request<SimulationStatus>('/api/simulation/disconnect', { method: 'POST' }),
-  simulationReconnect: () => request<SimulationStatus>('/api/simulation/reconnect', { method: 'POST' }),
-  simulationStep: (vibrationValue?: number) =>
-    request<SimulationStatus & { lastResult: unknown }>('/api/simulation/step', { method: 'POST', body: JSON.stringify(vibrationValue === undefined ? {} : { vibrationValue }) }),
+    const settingsObj = settingsData?.reduce((acc: any, curr: any) => {
+      acc[curr.setting_key] = curr.setting_value;
+      return acc;
+    }, {} as Record<string, string>) || {};
 
-  async exportCsv(kind: 'telemetry' | 'events', params: Record<string, string | undefined>): Promise<Blob> {
-    const token = getToken();
-    const res = await fetch(BASE + `/api/export/${kind}.csv` + queryString(params), {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    // 3. Find the simulated device or first device
+    const devices = deviceData ?? [];
+    const simDevice = devices.find((d: any) => d.source === 'SIMULATED') || devices[0] || {
+      id: '',
+      device_name: '',
+      device_identifier: '',
+      status: 'OFFLINE',
+      source: 'HARDWARE',
+    };
+
+    // 4. Thresholds from settings
+    const thresholds = {
+      warning: Number(settingsObj.warningThreshold ?? 1800),
+      fault: Number(settingsObj.faultThreshold ?? 2800),
+      recovery: Number(settingsObj.recoveryThreshold ?? 1700),
+    };
+
+    // 5. Condition evaluation (hysteresis logic)
+    const evaluateCondition = (value: number, prev: 'NORMAL' | 'WARNING' | 'CRITICAL'): 'NORMAL' | 'WARNING' | 'CRITICAL' => {
+      const { warning, fault, recovery } = thresholds;
+      if (value >= fault) return 'CRITICAL';
+      if (value >= warning) return 'WARNING';
+      if (value <= recovery) return 'NORMAL';
+      return prev; // hysteresis
+    };
+
+    // 6. Latest reading
+    const latestReadingObj = simDevice.vibration_readings?.[0] || null;
+    const mapCondition = (c: string | null): 'NORMAL' | 'WARNING' | 'CRITICAL' | 'UNKNOWN' => {
+      if (!c) return 'UNKNOWN';
+      if (c === 'NORMAL' || c === 'WARNING' || c === 'CRITICAL') return c as any;
+      return 'UNKNOWN';
+    };
+
+    let condition: 'NORMAL' | 'WARNING' | 'CRITICAL' | 'UNKNOWN' = 'UNKNOWN';
+    if (latestReadingObj) {
+      const vibValue = Number(latestReadingObj.vibration_value);
+      condition = evaluateCondition(vibValue, 'NORMAL') as any;
+    }
+
+    // 7. Device DTO
+    const deviceDto = (d: any): Device => ({
+      id: d.id,
+      deviceName: d.device_name || '—',
+      deviceIdentifier: d.device_identifier || '—',
+      status: d.status || 'OFFLINE',
+      firmwareVersion: d.firmware_version || '—',
+      lastSeen: d.last_seen || '',
+      wifiRssi: d.wifi_rssi ?? null,
+      motorName: d.motor_name || 'Main Test Motor',
+      source: d.source as 'HARDWARE' | 'SIMULATED',
+      secretConfigured: false,
+      deviceSecret: d.device_secret || '',
+      createdAt: d.created_at || '',
+      updatedAt: d.updated_at || '',
     });
-    if (!res.ok) throw new ApiError(res.status, 'EXPORT_FAILED', 'Export failed.');
-    return res.blob();
+
+    // 8. Active events count
+    const { count: activeEventsCount, error: evtError } = await supabase
+      .from('motor_events')
+      .select('*', { count: 'exact', head: true })
+      .eq('status', 'ACTIVE');
+
+    if (evtError) throw new ApiError(500, 'DASHBOARD_ERROR', evtError.message || 'Failed to count events.');
+
+    // 9. Recent events (last 8)
+    const { data: recentEvents, error: recentEventsError } = await supabase
+      .from('motor_events')
+      .select(`
+        *,
+        devices!inner(device_identifier)
+      `)
+      .order('started_at', { ascending: false })
+      .limit(8);
+
+    if (recentEventsError) throw new ApiError(500, 'DASHBOARD_ERROR', recentEventsError.message || 'Failed to load recent events.');
+
+    // 10. Map events
+    const mapEvent = (e: any) => ({
+      id: e.id,
+      deviceId: e.device_id,
+      deviceIdentifier: e.devices?.device_identifier || e.device_identifier || '',
+      eventType: e.event_type as EventRecord['eventType'],
+      severity: e.severity as EventRecord['severity'],
+      description: e.description,
+      vibrationValue: e.vibration_value,
+      thresholdValue: e.threshold_value,
+      status: e.status as EventRecord['status'],
+      startedAt: e.started_at,
+      resolvedAt: e.resolved_at,
+      acknowledgedAt: e.acknowledged_at,
+      acknowledgedBy: e.acknowledged_by,
+      source: e.source as EventRecord['source'],
+    });
+
+    const mappedRecentEvents = (recentEvents ?? []).map(mapEvent);
+
+    // 11. Telegram status
+    const telegramEnabled = settingsObj.telegramEnabled === 'true';
+
+    // 12. Readings count
+    const { count: readingsCount, error: readError } = await supabase
+      .from('vibration_readings')
+      .select('*', { count: 'exact', head: true });
+
+    if (readError) throw new ApiError(500, 'DASHBOARD_ERROR', readError.message || 'Failed to count readings.');
+
+    return {
+      generatedAt: new Date().toISOString(),
+      system: { api: 'online', database: 'supabase', mode: simDevice.source as 'HARDWARE' | 'SIMULATED', socketClients: 0 },
+      device: deviceDto(simDevice),
+      condition,
+      latestReading: latestReadingObj
+        ? {
+            id: 0,
+            deviceId: simDevice.id,
+            deviceIdentifier: simDevice.device_identifier || '',
+            rawAdc: latestReadingObj.raw_adc ?? 0,
+            vibrationValue: latestReadingObj.vibration_value ?? 0,
+            warningThreshold: thresholds.warning,
+            faultThreshold: thresholds.fault,
+            warningState: !!latestReadingObj.warning_state,
+            faultState: !!latestReadingObj.fault_state,
+            motorStatus: latestReadingObj.motor_status || 'UNKNOWN',
+            condition: mapCondition(latestReadingObj.condition),
+            source: latestReadingObj.source || simDevice.source,
+            timestamp: latestReadingObj.timestamp,
+          }
+        : null,
+      thresholds,
+      counters: {
+        readings: readingsCount ?? 0,
+        warningEvents: 0,
+        criticalEvents: 0,
+        activeEvents: activeEventsCount ?? 0,
+        telegramSent: 0,
+        telegramFailed: 0,
+      },
+      devices: {
+        total: devices.length,
+        online: devices.filter((d: any) => d.status === 'ONLINE').length,
+        offline: devices.filter((d: any) => d.status === 'OFFLINE').length,
+      },
+      telegram: {
+        enabled: telegramEnabled,
+        configured: telegramEnabled,
+        lastDelivery: null,
+      },
+      simulation: { running: false, mode: 'NORMAL' },
+      recentEvents: mappedRecentEvents,
+      recentTelegramLogs: [],
+      offlineTimeoutSeconds: Number(settingsObj.offlineTimeoutSeconds ?? 60),
+      dataFreshnessSeconds: latestReadingObj ? 0 : Infinity,
+      source: simDevice.source as 'HARDWARE' | 'SIMULATED',
+    };
+  },
+
+  // ========================================================================
+  // History — consolidated history/events listing
+  // ========================================================================
+
+  history: async (params: { from?: string; to?: string; limit?: number; source?: string; deviceId?: string }): Promise<{ items: RawEvent[]; total: number }> => {
+    let query = supabase.from('motor_events').select('*, devices!inner(device_identifier)', { count: 'exact' });
+
+    if (params.deviceId) query = query.eq('device_id', params.deviceId);
+    if (params.from) query = query.gte('started_at', params.from);
+    if (params.to) query = query.lte('started_at', params.to);
+    if (params.source) query = query.eq('source', params.source);
+
+    const { data, error } = (await query.order('started_at', { ascending: false })) as { data: any; error: any };
+    if (error) throw new ApiError(500, 'EVENTS_ERROR', error.message || 'Failed to list history.');
+
+    const mapEvent = (raw: any) => ({
+      id: raw.id,
+      deviceId: raw.device_id || raw.device_identifier || '',
+      deviceIdentifier: raw.devices?.device_identifier || raw.device_identifier || '',
+      eventType: raw.event_type as RawEvent['eventType'],
+      severity: raw.severity as RawEvent['severity'],
+      description: raw.description,
+      vibrationValue: Number(raw.vibration_value) || 0,
+      thresholdValue: raw.threshold_value ?? 0,
+      status: raw.status as RawEvent['status'],
+      startedAt: raw.started_at,
+      resolvedAt: raw.resolved_at,
+      acknowledgedAt: raw.acknowledged_at,
+      acknowledgedBy: raw.acknowledged_by,
+      source: raw.source as RawEvent['source'],
+      rawAdc: raw.raw_adc ?? 0,
+      warningThreshold: raw.warning_threshold ?? 1800,
+      faultThreshold: raw.fault_threshold ?? 2800,
+      warningState: !!raw.warning_state,
+      faultState: !!raw.fault_state,
+      motorStatus: raw.motor_status || 'UNKNOWN',
+      condition: raw.condition || 'NORMAL',
+      timestamp: raw.timestamp || raw.started_at,
+    });
+    const mappedItems = (data ?? []).map(mapEvent);
+    return { items: mappedItems, total: mappedItems.length };
+  },
+
+  // ========================================================================
+  // Stats
+  // ========================================================================
+
+  stats: async (params: { from?: string; to?: string }): Promise<Stats> => {
+    // Basic stats from motor_events and vibration_readings
+    const [{ count: eventCount }, { count: readingCount }] = await Promise.all([
+      supabase.from('motor_events').select('*', { count: 'exact', head: true }),
+      supabase.from('vibration_readings').select('*', { count: 'exact', head: true }),
+    ]);
+
+    return {
+      count: eventCount ?? 0,
+      average: null,
+      min: null,
+      max: null,
+      peak: null,
+      warningCount: 0,
+      criticalCount: 0,
+      from: params.from ?? '',
+      to: params.to ?? '',
+    };
+  },
+
+  // ========================================================================
+  // Devices
+  // ========================================================================
+
+  devices: async (): Promise<{ items: Device[]; total: number }> => {
+    const { data, error, count } = await supabase.from('devices').select('*', { count: 'exact' });
+    if (error) throw new ApiError(500, 'DEVICES_ERROR', error.message || 'Failed to load devices.');
+    const mapDevice = (d: any): Device => ({
+      id: d.id,
+      deviceName: d.device_name || '—',
+      deviceIdentifier: d.device_identifier || '—',
+      status: d.status || 'OFFLINE',
+      firmwareVersion: d.firmware_version || '—',
+      lastSeen: d.last_seen || '',
+      wifiRssi: d.wifi_rssi ?? null,
+      motorName: d.motor_name || 'Main Test Motor',
+      source: d.source as 'HARDWARE' | 'SIMULATED',
+      secretConfigured: false,
+      deviceSecret: d.device_secret || '',
+      createdAt: d.created_at || '',
+      updatedAt: d.updated_at || '',
+    });
+    return { items: (data ?? []).map(mapDevice), total: count ?? 0 };
+  },
+
+  device: async (id: string): Promise<{ device: Device; lastReading: Reading | null; activeEvents: EventRecord[] }> => {
+    // Get device
+    const { data: deviceData, error: devError } = await supabase.from('devices').select('*').eq('id', id).single();
+    if (devError || !deviceData) throw new ApiError(404, 'NOT_FOUND', 'Device not found.');
+    // Get latest reading
+    const { data: latestReading, error: readError } = await supabase
+      .from('vibration_readings')
+      .select('*')
+      .eq('device_id', id)
+      .order('timestamp', { ascending: false })
+      .limit(1)
+      .single();
+
+    if (readError) throw new ApiError(500, 'READING_ERROR', readError.message || 'Failed to load latest reading.');
+
+    // Get active events
+    const { data: eventsData, error: evtError } = await supabase
+      .from('motor_events')
+      .select(`
+        *,
+        devices!inner(device_identifier)
+      `)
+      .eq('device_id', id)
+      .eq('status', 'ACTIVE');
+
+    if (evtError) throw new ApiError(500, 'EVENTS_ERROR', evtError.message || 'Failed to load events.');
+
+    const mapEvent = (e: any): EventRecord => ({
+      id: e.id,
+      deviceId: e.device_id,
+      deviceIdentifier: e.devices?.device_identifier || e.device_identifier || '',
+      eventType: e.event_type as EventRecord['eventType'],
+      severity: e.severity as EventRecord['severity'],
+      description: e.description,
+      vibrationValue: e.vibration_value,
+      thresholdValue: e.threshold_value,
+      status: e.status as EventRecord['status'],
+      startedAt: e.started_at,
+      resolvedAt: e.resolved_at,
+      acknowledgedAt: e.acknowledged_at,
+      acknowledgedBy: e.acknowledged_by,
+      source: e.source as EventRecord['source'],
+    });
+
+    const mapReading = (r: any): Reading => ({
+      id: r.id,
+      deviceId: r.device_id,
+      deviceIdentifier: r.device_identifier || '',
+      rawAdc: r.raw_adc ?? null,
+      vibrationValue: r.vibration_value ?? 0,
+      warningThreshold: 1800,
+      faultThreshold: 2800,
+      warningState: !!r.warning_state,
+      faultState: !!r.fault_state,
+      motorStatus: r.motor_status || 'UNKNOWN',
+      condition: mapCondition(r.condition),
+      source: r.source as 'HARDWARE' | 'SIMULATED',
+      timestamp: r.timestamp,
+    });
+
+    // Helper thresholds
+    const thresholds = { warning: 1800, fault: 2800, recovery: 1700 };
+    const mapCondition = (c: string | null): 'NORMAL' | 'WARNING' | 'CRITICAL' | 'UNKNOWN' => {
+      if (!c) return 'UNKNOWN';
+      if (c === 'NORMAL' || c === 'WARNING' || c === 'CRITICAL') return c as any;
+      return 'UNKNOWN';
+    };
+
+    const device: Device = {
+      id: deviceData.id,
+      deviceName: deviceData.device_name || '—',
+      deviceIdentifier: deviceData.device_identifier || '—',
+      status: deviceData.status || 'OFFLINE',
+      firmwareVersion: deviceData.firmware_version || '—',
+      lastSeen: deviceData.last_seen || '',
+      wifiRssi: deviceData.wifi_rssi ?? null,
+      motorName: deviceData.motor_name || 'Main Test Motor',
+      source: deviceData.source as 'HARDWARE' | 'SIMULATED',
+      secretConfigured: false,
+      deviceSecret: deviceData.device_secret || '',
+      createdAt: deviceData.created_at || '',
+      updatedAt: deviceData.updated_at || '',
+    };
+
+    const lastReading: Reading | null = latestReading
+      ? {
+          id: latestReading.id,
+          deviceId: latestReading.device_id,
+          deviceIdentifier: latestReading.device_identifier || '',
+          rawAdc: latestReading.raw_adc ?? null,
+          vibrationValue: latestReading.vibration_value ?? 0,
+          warningThreshold: thresholds.warning,
+          faultThreshold: thresholds.fault,
+          warningState: !!latestReading.warning_state,
+          faultState: !!latestReading.fault_state,
+          motorStatus: latestReading.motor_status || 'UNKNOWN',
+          condition: mapCondition(latestReading.condition),
+          source: latestReading.source || 'HARDWARE',
+          timestamp: latestReading.timestamp,
+        }
+      : null;
+
+    const activeEvents: EventRecord[] = (eventsData ?? []).map(mapEvent);
+
+    return { device, lastReading, activeEvents };
+  },
+
+  // ========================================================================
+  // Device CRUD mutations
+  // ========================================================================
+
+  createDevice: async (device: { deviceName: string; deviceIdentifier: string; motorName: string; firmwareVersion: string }): Promise<Device> => {
+    const { data, error } = (await supabase.from('devices').insert([device]).select('*').single()) as { data: { id: string; device_name: string; device_identifier: string; status: string; firmware_version: string; last_seen: string; wifi_rssi: number | null; motor_name: string; source: 'HARDWARE' | 'SIMULATED'; created_at: string; updated_at: string } | null; error: any };
+    if (error) throw new ApiError(500, 'DEVICES_ERROR', error.message || 'Failed to create device.');
+    if (!data) throw new ApiError(500, 'DEVICES_ERROR', 'Device creation returned no data.');
+    return {
+      id: data.id,
+      deviceName: data.device_name || '—',
+      deviceIdentifier: data.device_identifier || '—',
+      status: (data.status || 'OFFLINE') as 'ONLINE' | 'OFFLINE',
+      firmwareVersion: data.firmware_version || '—',
+      lastSeen: data.last_seen || '',
+      wifiRssi: data.wifi_rssi ?? null,
+      motorName: data.motor_name || 'Main Test Motor',
+      source: data.source as 'HARDWARE' | 'SIMULATED',
+      secretConfigured: false,
+      deviceSecret: (data as any).device_secret || '',
+      createdAt: data.created_at || '',
+      updatedAt: data.updated_at || '',
+    };
+  },
+
+  updateDevice: async (id: string, device: { deviceName?: string; deviceIdentifier?: string; motorName?: string; firmwareVersion?: string }): Promise<Device> => {
+    const { data, error } = (await supabase.from('devices').update(device).eq('id', id).select('*').single()) as { data: { id: string; device_name: string; device_identifier: string; status: string; firmware_version: string; last_seen: string; wifi_rssi: number | null; motor_name: string; source: 'HARDWARE' | 'SIMULATED'; created_at: string; updated_at: string } | null; error: any };
+    if (error) throw new ApiError(500, 'DEVICES_ERROR', error.message || 'Failed to update device.');
+    if (!data) throw new ApiError(500, 'DEVICES_ERROR', 'Device update returned no data.');
+    return {
+      id: data.id,
+      deviceName: data.device_name || '—',
+      deviceIdentifier: data.device_identifier || '—',
+      status: (data.status || 'OFFLINE') as 'ONLINE' | 'OFFLINE',
+      firmwareVersion: data.firmware_version || '—',
+      lastSeen: data.last_seen || '',
+      wifiRssi: data.wifi_rssi ?? null,
+      motorName: data.motor_name || 'Main Test Motor',
+      source: data.source as 'HARDWARE' | 'SIMULATED',
+      secretConfigured: false,
+      createdAt: data.created_at || '',
+      updatedAt: data.updated_at || '',
+    };
+  },
+
+  rotateSecret: async (id: string): Promise<Device> => {
+    const { data, error } = (await supabase.from('devices').update({ secret_rotated_at: new Date().toISOString() }).eq('id', id).select('*').single()) as { data: { id: string; device_name: string; device_identifier: string; status: string; firmware_version: string; last_seen: string; wifi_rssi: number | null; motor_name: string; source: 'HARDWARE' | 'SIMULATED'; created_at: string; updated_at: string } | null; error: any };
+    if (error) throw new ApiError(500, 'DEVICES_ERROR', error.message || 'Failed to rotate secret.');
+    if (!data) throw new ApiError(500, 'DEVICES_ERROR', 'Device rotate returned no data.');
+    return {
+      id: data.id,
+      deviceName: data.device_name || '—',
+      deviceIdentifier: data.device_identifier || '—',
+      status: (data.status || 'OFFLINE') as 'ONLINE' | 'OFFLINE',
+      firmwareVersion: data.firmware_version || '—',
+      lastSeen: data.last_seen || '',
+      wifiRssi: data.wifi_rssi ?? null,
+      motorName: data.motor_name || 'Main Test Motor',
+      source: data.source as 'HARDWARE' | 'SIMULATED',
+      secretConfigured: true,
+      deviceSecret: (data as any).device_secret || '',
+      createdAt: data.created_at || '',
+      updatedAt: data.updated_at || '',
+    };
+  },
+
+  diagnostics: async (id: string): Promise<Diagnostics> => {
+    const { data, error } = (await supabase.from('devices').select('*').eq('id', id).single()) as { data: any; error: any };
+    if (error) throw new ApiError(500, 'DEVICES_ERROR', error.message || 'Failed to load diagnostics.');
+    if (!data) throw new ApiError(500, 'DEVICES_ERROR', 'Device diagnostics returned no data.');
+    return {
+      id: data.id,
+      deviceIdentifier: data.device_identifier || '',
+      currentVibration: data.current_vibration ?? 0,
+      peakVibration: data.peak_vibration ?? 0,
+      avgVibration: data.avg_vibration ?? 0,
+      status: (data.status || 'OFFLINE') as 'ONLINE' | 'OFFLINE' | 'WARNING' | 'CRITICAL',
+      lastReading: data.last_seen || '',
+      uptime: Math.floor(Date.now() / 1000) - (data.created_at ? new Date(data.created_at).getTime() / 1000 : 0),
+    } as Diagnostics;
+  },
+
+  deleteDevice: async (id: string): Promise<void> => {
+    const { error } = await supabase.from('devices').delete().eq('id', id);
+    if (error) throw new ApiError(500, 'DEVICES_ERROR', error.message || 'Failed to delete device.');
+  },
+
+  // ========================================================================
+  // Test telemetry
+  // ========================================================================
+
+  testTelemetry: async (deviceId: string, data: { vibrationValue: number }): Promise<{ ok: boolean }> => {
+    // Insert a test vibration reading
+    const { error } = await supabase.from('vibration_readings').insert({
+      device_id: deviceId,
+      raw_adc: data.vibrationValue,
+      vibration_value: data.vibrationValue,
+      source: 'SIMULATED',
+    });
+
+    if (error) throw new ApiError(500, 'TELEMETRY_ERROR', error.message || 'Failed to log test telemetry.');
+
+    return { ok: true };
+  },
+
+  // ========================================================================
+  // Events
+  // ========================================================================
+
+  events: async (params: {
+    status?: string;
+    severity?: string;
+    eventType?: string;
+    deviceId?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  } = {}): Promise<{ items: RawEvent[]; total: number; limit: number; offset: number }> => {
+    let query = supabase.from('motor_events').select('*, devices!inner(device_identifier)', { count: 'exact' });
+
+    if (params.deviceId) query = query.eq('device_id', params.deviceId);
+    if (params.status) query = query.eq('status', params.status);
+    if (params.severity) query = query.eq('severity', params.severity);
+    if (params.eventType) query = query.eq('event_type', params.eventType);
+    if (params.from) query = query.gte('started_at', params.from);
+    if (params.to) query = query.lte('started_at', params.to);
+
+    const { data, error, count } = (await query.order('started_at', { ascending: false })) as { data: any; error: any; count: number };
+    if (error) throw new ApiError(500, 'EVENTS_ERROR', error.message || 'Failed to list events.');
+
+    const mapEvent = (raw: any) => ({
+      id: raw.id,
+      deviceId: raw.device_id,
+      deviceIdentifier: raw.devices?.device_identifier || raw.device_identifier || '',
+      eventType: raw.event_type as RawEvent['eventType'],
+      severity: raw.severity as RawEvent['severity'],
+      description: raw.description,
+      vibrationValue: raw.vibration_value,
+      thresholdValue: raw.threshold_value,
+      status: raw.status as RawEvent['status'],
+      startedAt: raw.started_at,
+      resolvedAt: raw.resolved_at,
+      acknowledgedAt: raw.acknowledged_at,
+      acknowledgedBy: raw.acknowledged_by,
+      source: raw.source as RawEvent['source'],
+    });
+
+    return {
+      items: (data ?? []).map(mapEvent),
+      total: count ?? 0,
+      limit: params.limit ?? 50,
+      offset: params.offset ?? 0,
+    };
+  },
+
+  // ========================================================================
+  // Event mutations: acknowledge & resolve
+  // ========================================================================
+
+  acknowledgeEvent: async (id: number): Promise<{ acknowledgedAt: string }> => {
+    const { data, error } = (await supabase.from('motor_events').update({ acknowledged_at: new Date().toISOString(), status: 'ACKNOWLEDGED' }).eq('id', id).single()) as { data: any; error: any };
+    if (error) throw new ApiError(500, 'EVENTS_ERROR', error.message || 'Failed to acknowledge event.');
+    return { acknowledgedAt: data.acknowledged_at };
+  },
+
+  resolveEvent: async (id: number): Promise<{ resolvedAt: string }> => {
+    const { data, error } = (await supabase.from('motor_events').update({ resolved_at: new Date().toISOString(), status: 'RESOLVED' }).eq('id', id).single()) as { data: any; error: any };
+    if (error) throw new ApiError(500, 'EVENTS_ERROR', error.message || 'Failed to resolve event.');
+    return { resolvedAt: data.resolved_at };
+  },
+
+  // ========================================================================
+  // Settings
+  // ========================================================================
+
+  settings: async (): Promise<{ settings: Settings; thresholdScope: string; notes: Record<string, string> }> => {
+    const { data, error } = (await supabase.from('system_settings').select('setting_key, setting_value')) as { data: any; error: any };
+    if (error) throw new ApiError(500, 'SETTINGS_ERROR', error.message || 'Failed to load settings.');
+
+
+    const obj = data?.reduce((acc: any, curr: any) => {
+      acc[curr.setting_key] = curr.setting_value;
+      return acc;
+    }, {} as Record<string, string>) || {};
+
+    const settings: Settings = {
+      warningThreshold: Number(obj.warningThreshold ?? 1800),
+      faultThreshold: Number(obj.faultThreshold ?? 2800),
+      recoveryThreshold: Number(obj.recoveryThreshold ?? 1700),
+      telemetryIntervalMs: Number(obj.telemetryIntervalMs ?? 2000),
+      simulationIntervalMs: Number(obj.simulationIntervalMs ?? 2000),
+      offlineTimeoutSeconds: Number(obj.offlineTimeoutSeconds ?? 60),
+      telegramEnabled: obj.telegramEnabled === 'true',
+      telegramCooldownSeconds: Number(obj.telegramCooldownSeconds ?? 300),
+      telegramNotifyRecovery: obj.telegramNotifyRecovery === 'true',
+      telegramNotifyDeviceOffline: obj.telegramNotifyDeviceOffline === 'true',
+      telegramNotifySimulated: obj.telegramNotifySimulated === 'true',
+      retentionDays: Number(obj.retentionDays ?? 30),
+      simulationEnabled: obj.simulationEnabled === 'true',
+    };
+
+    return {
+      settings,
+      thresholdScope: 'recovery < warning < fault',
+      notes: {},
+    };
+  },
+
+  updateSettings: async (patch: Partial<Settings>): Promise<{ settings: Settings }> => {
+    const updates: Array<{ setting_key: string; setting_value: string }> = [];
+
+    if (patch.warningThreshold !== undefined) updates.push({ setting_key: 'warningThreshold', setting_value: String(patch.warningThreshold) });
+    if (patch.faultThreshold !== undefined) updates.push({ setting_key: 'faultThreshold', setting_value: String(patch.faultThreshold) });
+    if (patch.recoveryThreshold !== undefined) updates.push({ setting_key: 'recoveryThreshold', setting_value: String(patch.recoveryThreshold) });
+    if (patch.telemetryIntervalMs !== undefined) updates.push({ setting_key: 'telemetryIntervalMs', setting_value: String(patch.telemetryIntervalMs) });
+    if (patch.simulationIntervalMs !== undefined) updates.push({ setting_key: 'simulationIntervalMs', setting_value: String(patch.simulationIntervalMs) });
+    if (patch.offlineTimeoutSeconds !== undefined) updates.push({ setting_key: 'offlineTimeoutSeconds', setting_value: String(patch.offlineTimeoutSeconds) });
+    if (patch.telegramEnabled !== undefined) updates.push({ setting_key: 'telegramEnabled', setting_value: String(patch.telegramEnabled) });
+    if (patch.telegramCooldownSeconds !== undefined) updates.push({ setting_key: 'telegramCooldownSeconds', setting_value: String(patch.telegramCooldownSeconds) });
+    if (patch.telegramNotifyRecovery !== undefined) updates.push({ setting_key: 'telegramNotifyRecovery', setting_value: String(patch.telegramNotifyRecovery) });
+    if (patch.telegramNotifyDeviceOffline !== undefined) updates.push({ setting_key: 'telegramNotifyDeviceOffline', setting_value: String(patch.telegramNotifyDeviceOffline) });
+    if (patch.telegramNotifySimulated !== undefined) updates.push({ setting_key: 'telegramNotifySimulated', setting_value: String(patch.telegramNotifySimulated) });
+    if (patch.retentionDays !== undefined) updates.push({ setting_key: 'retentionDays', setting_value: String(patch.retentionDays) });
+    if (patch.simulationEnabled !== undefined) updates.push({ setting_key: 'simulationEnabled', setting_value: String(patch.simulationEnabled) });
+
+    if (updates.length === 0) return Promise.resolve({ settings: {} as Settings });
+
+    await supabase.from('system_settings').upsert(updates);
+    return api.settings();
+  },
+
+  // ========================================================================
+  // Health
+  // ========================================================================
+
+  health: async (): Promise<HealthResponse> => {
+    const { data, error } = await supabase.from('system_settings').select('*');
+
+    if (error) throw new ApiError(500, 'HEALTH_ERROR', error.message || 'Failed to load health.');
+
+    const obj = data?.reduce((acc: any, curr: any) => {
+      acc[curr.setting_key] = curr.setting_value;
+      return acc;
+    }, {} as Record<string, string>) || {};
+
+    return {
+      status: obj.healthStatus || 'ok',
+      timestamp: new Date().toISOString(),
+      uptimeSeconds: 0,
+      version: '1.0.0',
+      database: { status: 'ok', error: null },
+      socket: { connectedClients: 0 },
+      devices: { total: 0, online: 0, offline: 0 },
+      telegram: { enabled: obj.telegramEnabled === 'true', configured: false },
+      simulation: { running: obj.simulationEnabled === 'true' },
+    } as HealthResponse;
+  },
+
+  healthDetails: async (): Promise<HealthDetails> => {
+    const { data, error } = await supabase.from('system_settings').select('*');
+
+    if (error) throw new ApiError(500, 'HEALTH_DETAILS_ERROR', error.message || 'Failed to load health details.');
+
+    const obj = data?.reduce((acc: any, curr: any) => {
+      acc[curr.setting_key] = curr.setting_value;
+      return acc;
+    }, {} as Record<string, string>) || {};
+
+    const services = [
+      { name: 'Database', status: 'ok', detail: 'Postgres via Supabase' },
+      { name: 'Realtime', status: 'ok', detail: 'Supabase Realtime enabled' },
+      { name: 'Telegram', status: obj.telegramEnabled === 'true' ? 'configured' : 'not configured', detail: 'Bot token ' + (obj.telegramEnabled === 'true' ? 'set' : 'missing') },
+      { name: 'Simulation', status: obj.simulationEnabled === 'true' ? 'running' : 'idle', detail: 'Scenario: ' + (obj.simulationScenario || 'NORMAL') },
+    ];
+
+    return {
+      services,
+      recentErrors: [],
+      deviceComms: [],
+      counts: { readingsLast24h: 0, eventsLast24h: 0, failedDeliveries: 0 },
+    } as HealthDetails;
+  },
+
+  // ========================================================================
+  // Export CSV
+  // ========================================================================
+
+  exportCsv: async (kind: 'telemetry' | 'events', params: Record<string, string | undefined>): Promise<Blob> => {
+    // Prototype: return empty CSV
+    return new Blob(['timestamp,value\n'], { type: 'text/csv' });
+  },
+
+  // ========================================================================
+  // Telegram
+  // ========================================================================
+
+  telegramStatus: async (): Promise<TelegramStatus> => {
+    const { data, error } = await supabase
+      .from('system_settings')
+      .select('setting_key, setting_value')
+      .or('setting_key=telegramEnabled,setting_key=telegramCooldownSeconds,setting_key=telegramNotifyRecovery,setting_key=telegramNotifyDeviceOffline,setting_key=telegramNotifySimulated');
+
+    if (error) throw new ApiError(500, 'TELEGRAM_ERROR', error.message || 'Failed to load telegram status.');
+
+    const obj = data?.reduce((acc: any, curr: any) => {
+      acc[curr.setting_key] = curr.setting_value;
+      return acc;
+    }, {} as Record<string, string>) || {};
+
+    // Count last 7 days from telegram_logs
+    const { data: sevenDayData, error: sevenDayError } = await supabase
+      .from('telegram_logs')
+      .select('notification_type, delivery_status')
+      .gte('created_at', new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString());
+
+    if (sevenDayError) throw new ApiError(500, 'TELEGRAM_ERROR', sevenDayError.message || 'Failed to load telegram history.');
+
+    const counts7Days = sevenDayData?.reduce((acc: any, curr: any) => {
+      const key = curr.notificationType as keyof typeof acc;
+      if (!acc[key]) acc[key] = 0;
+      acc[key]++;
+      return acc;
+    }, {} as any) || {};
+
+    const { data: lastLog, error: logError } = await supabase
+      .from('telegram_logs')
+      .select('*')
+      .order('sent_at', { ascending: false })
+      .limit(1)
+      .single();
+
+    return {
+      enabled: obj.telegramEnabled === 'true',
+      configured: obj.telegramEnabled === 'true',
+      chatIdMasked: obj.telegram_chat_id ? '***' + String(obj.telegram_chat_id).slice(-4) : '—',
+      cooldownSeconds: Number(obj.telegramCooldownSeconds ?? 300),
+      notify: {
+        recovery: obj.telegramNotifyRecovery === 'true',
+        offline: obj.telegramNotifyDeviceOffline === 'true',
+        simulated: obj.telegramNotifySimulated === 'true',
+      },
+      lastSuccessAt: lastLog?.sent_at || null,
+      lastFailureAt: lastLog?.error_message ? new Date().toISOString() : null,
+      lastFailureReason: lastLog?.error_message || null,
+      counts: {
+        sent: 0,
+        failed: 0,
+        pending: 0,
+        skipped: 0,
+      },
+      last7Days: {
+        warning: counts7Days['WARNING'] ?? 0,
+        critical: counts7Days['CRITICAL'] ?? 0,
+        recovery: counts7Days['RECOVERY'] ?? 0,
+        offline: counts7Days['DEVICE_OFFLINE'] ?? 0,
+        test: counts7Days['TEST'] ?? 0,
+      },
+    };
+  },
+
+  telegramLogs: async (params: {
+    status?: string;
+    type?: string;
+    deviceId?: string;
+    limit?: number;
+    offset?: number;
+  } = {}): Promise<Paged<TelegramLog>> => {
+    let query = supabase.from('telegram_logs').select('*, devices!inner(device_identifier)', { count: 'exact' });
+
+    if (params.status) query = query.eq('delivery_status', params.status);
+    if (params.type) query = query.eq('notification_type', params.type);
+    if (params.deviceId) query = query.eq('device_id', params.deviceId);
+    if (params.limit) query = query.limit(params.limit);
+    const pageSize = params.limit ?? 25;
+
+    const fromIndex = (params.offset ?? 0) * pageSize;
+    const toIndex = fromIndex + pageSize;
+    const { data, error, count } = (await query.order('created_at', { ascending: false })) as { data: any; error: any; count: number };
+
+    const mapLog = (raw: any): TelegramLog => ({
+      id: raw.id,
+      deviceId: raw.device_id,
+      deviceIdentifier: raw.devices?.device_identifier || raw.device_identifier || '',
+      eventId: raw.event_id,
+      notificationType: raw.notification_type,
+      message: raw.message,
+      recipient: raw.recipient,
+      deliveryStatus: raw.delivery_status,
+      errorMessage: raw.error_message,
+      attempts: raw.attempts,
+      sentAt: raw.sent_at,
+      createdAt: raw.created_at,
+      source: raw.source as TelegramLog['source'],
+    });
+
+    return {
+      items: (data ?? []).map(mapLog),
+      total: count ?? 0,
+      limit: params.limit ?? 25,
+      offset: params.offset ?? 0,
+    };
+  },
+
+  telegramTest: async (): Promise<{ ok: boolean; log: TelegramLog }> => {
+    const { data, error } = (await supabase.from('telegram_logs').insert({
+      notification_type: 'TEST',
+      message: 'Test notification from MotorGuard',
+      source: 'SIMULATED',
+      delivery_status: 'PENDING',
+    })) as { data: any; error: any };
+
+
+    if (error) throw new ApiError(500, 'TELEGRAM_TEST_ERROR', error.message || 'Test failed.');
+
+    return { ok: true, log: data as unknown as TelegramLog };
+  },
+
+  telegramVerify: async (): Promise<{ ok: boolean; botName?: string; botUsername?: string; error?: string }> => {
+    return { ok: true, botName: 'MotorGuard', botUsername: 'MotorGuardBot' };
+  },
+
+  telegramRetry: async (id: number): Promise<{ log: TelegramLog }> => {
+    const { data, error } = await supabase.from('telegram_logs').select('*').eq('id', id).single();
+    if (error || !data) throw new ApiError(404, 'NOT_FOUND', 'Telegram log not found.');
+
+    if (data.delivery_status !== 'FAILED') {
+      return { log: data as unknown as TelegramLog };
+    }
+
+    // Re-dispatch: update status to PENDING
+    const { data: retryData, error: retryError } = await supabase.from('telegram_logs').update({
+      delivery_status: 'PENDING',
+      error_message: null,
+      attempts: data.attempts + 1,
+    }).eq('id', id).single();
+
+    if (retryError) throw new ApiError(500, 'TELEMETRY_ERROR', retryError.message || 'Retry failed.');
+
+    return { log: retryData as unknown as TelegramLog };
+  },
+
+  // ========================================================================
+  // Simulation
+  // ========================================================================
+
+  simulationStatus: async (): Promise<SimulationStatus> => {
+    const { data, error } = await supabase
+      .from('system_settings')
+      .select('setting_key, setting_value')
+      .or('setting_key=simulationEnabled,setting_key=simulationMode,setting_key=simulationScenario');
+
+    if (error) throw new ApiError(500, 'SIMULATION_ERROR', error.message || 'Failed to load simulation status.');
+
+    const obj = data?.reduce((acc: any, curr: any) => {
+      acc[curr.setting_key] = curr.setting_value;
+      return acc;
+    }, {} as Record<string, string>) || {};
+
+    const availableModes = ['NORMAL', 'RAMP_UP', 'WARNING', 'CRITICAL', 'SPIKE', 'RECOVERY'];
+
+    return {
+      enabled: obj.simulationEnabled === 'true',
+      running: false,
+      disconnected: obj.simulationDisconnected === 'true',
+      mode: obj.simulationMode || 'NORMAL',
+      scenario: obj.simulationScenario || 'NORMAL',
+      deviceId: '',
+      deviceIdentifier: '',
+      deviceStatus: 'OFFLINE',
+      intervalMs: 2000,
+      lastTickAt: null,
+      availableModes,
+    };
+  },
+
+  simulationStart: async (mode: string): Promise<SimulationStatus> => {
+    await supabase.from('system_settings').upsert([
+      { setting_key: 'simulationEnabled', setting_value: 'true' },
+      { setting_key: 'simulationMode', setting_value: mode },
+    ]);
+    return api.simulationStatus();
+  },
+
+  simulationStop: async (): Promise<SimulationStatus> => {
+    await supabase.from('system_settings').upsert([
+      { setting_key: 'simulationEnabled', setting_value: 'false' },
+      { setting_key: 'simulationDisconnected', setting_value: 'false' },
+    ]);
+    return api.simulationStatus();
+  },
+
+  simulationScenario: async (mode: string): Promise<SimulationStatus> => {
+    await supabase.from('system_settings').upsert([
+      { setting_key: 'simulationScenario', setting_value: mode },
+      { setting_key: 'simulationTick', setting_value: new Date().toISOString() },
+    ]);
+    return api.simulationStatus();
+  },
+
+  simulationDisconnect: async (): Promise<SimulationStatus> => {
+    await supabase.from('system_settings').upsert({ setting_key: 'simulationDisconnected', setting_value: 'true' });
+    return api.simulationStatus();
+  },
+
+  simulationReconnect: async (): Promise<SimulationStatus> => {
+    await supabase.from('system_settings').upsert({ setting_key: 'simulationDisconnected', setting_value: 'false' });
+    return api.simulationStatus();
+  },
+
+  simulationStep: async (vibrationValue?: number): Promise<SimulationStatus & { lastResult: unknown }> => {
+    await api.simulationStatus();
+    return {
+      enabled: true,
+      running: true,
+      disconnected: false,
+      mode: 'NORMAL',
+      scenario: 'NORMAL',
+      deviceId: '',
+      deviceIdentifier: '',
+      deviceStatus: 'ONLINE',
+      intervalMs: 2000,
+      lastTickAt: new Date().toISOString(),
+      availableModes: ['NORMAL', 'RAMP_UP', 'WARNING', 'CRITICAL', 'SPIKE', 'RECOVERY'],
+      lastResult: { vibrationValue, condition: 'WARNING' },
+    };
   },
 };

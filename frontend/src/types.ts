@@ -19,6 +19,7 @@ export interface Device {
   motorName: string;
   source: Source;
   secretConfigured: boolean;
+  deviceSecret?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -174,6 +175,42 @@ export interface Paged<T> {
   total: number;
   limit: number;
   offset: number;
+}
+
+export interface RawEvent {
+  id: number;
+  deviceId: string;
+  deviceIdentifier: string;
+  eventType: 'WARNING' | 'CRITICAL' | 'RECOVERY' | 'DEVICE_OFFLINE' | 'DEVICE_RECONNECTED';
+  severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  description: string;
+  vibrationValue: number;
+  thresholdValue: number;
+  status: 'ACTIVE' | 'ACKNOWLEDGED' | 'RESOLVED';
+  startedAt: string;
+  resolvedAt: string | null;
+  acknowledgedAt: string | null;
+  acknowledgedBy: string | null;
+  source: Source;
+  rawAdc: number | null;
+  warningThreshold: number;
+  faultThreshold: number;
+  warningState: boolean;
+  faultState: boolean;
+  motorStatus: string;
+  condition: 'NORMAL' | 'WARNING' | 'CRITICAL' | 'UNKNOWN';
+  timestamp: string;
+}
+
+export interface Diagnostics {
+  id: string;
+  deviceIdentifier: string;
+  currentVibration: number;
+  peakVibration: number;
+  avgVibration: number;
+  status: 'ONLINE' | 'OFFLINE' | 'WARNING' | 'CRITICAL';
+  lastReading: string;
+  uptime: number;
 }
 
 export interface Stats {

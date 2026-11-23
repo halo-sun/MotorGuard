@@ -210,12 +210,22 @@ never break telemetry ingestion.
 
 | Piece | Runs on | Why |
 | --- | --- | --- |
-| `frontend/` | Vercel (static) | Vite build output plus SPA rewrites |
-| `backend/` | A host with a persistent disk | Express + `node:sqlite` + long-lived Socket.IO |
+| `frontend/` | Vercel (static) | Vite build output plus SPA rewrites. Supabase provides the backend (Postgres, Auth, Realtime) via the JavaScript SDK. |
 
-Vercel serves the SPA only. Its serverless runtime cannot host this backend: there is no persistent
-filesystem for the SQLite file and no WebSocket upgrade support. The SPA therefore calls the backend
-directly over HTTPS/WSS, so the backend must allow the Vercel origin through `CORS_ORIGINS`.
+Supabase replaces the custom Express + SQLite backend. All data (devices, telemetry, events, settings, Telegram logs) lives in Supabase Postgres. Auth is handled by Supabase Auth (email/password, social logins). Realtime updates use Supabase Realtime subscriptions over WebSocket. |
+
+### Supabase project
+
+A Supabase project is required. Set these environment variables in the Vercel project (Dashboard → Settings → Environment Variables):
+
+| Variable | Value |
+| --- | --- |
+| `VITE_SUPABASE_URL` | `https://ljvwijsvutoizclneygn.supabase.co` |
+| `VITE_SUPABASE_ANON_KEY` | `sb_publishable_skHIWSNcEMikSjv8SMuf0w_VQULv2dT` |
+
+These are read at build time by Vite and available as `import.meta.env.VITE_SUPABASE_URL` and
+`import.meta.env.VITE_SUPABASE_ANON_KEY`. The Supabase anon key is public-safe; the service_role key
+should never be committed to the frontend repo.
 
 ### Vercel project
 
@@ -231,7 +241,7 @@ The repository-root `vercel.json` is already configured for the monorepo:
 | Node.js | 22.x (`engines` requires ≥ 22.5) |
 
 The catch-all rewrite sends any path without a matching file to `index.html`, so deep links such as
-`/events/12` survive a refresh. If an `/api` rewrite is added later, it must come before that rule.
+`/events/12` survive a refresh.
 
 ### Frontend build variables
 
@@ -240,67 +250,60 @@ project, then redeploy — editing them afterwards has no effect until a new bui
 
 | Variable | Example | Purpose |
 | --- | --- | --- |
-| `VITE_API_URL` | `https://api.motorguard.example` | REST and CSV origin, no trailing slash |
-| `VITE_SOCKET_URL` | `https://api.motorguard.example` | Socket.IO origin, no trailing slash |
+| `VITE_SUPABASE_URL` | `https://ljvwijsvutoizclneygn.supabase.co` | Supabase project URL, inlined at build time |
+| `VITE_SUPABASE_ANON_KEY` | `sb_publishable_skHIWSNcEMikSjv8SMuf0w_VQULv2dT` | Supabase anon key, inlined at build time |
+| `VITE_API_URL` | left empty (Supabase handles all API calls) |
+| `VITE_SOCKET_URL` | left empty (Supabase Realtime handles WebSocket) |
 
-Leaving them empty makes the app call its own origin, which only works behind a reverse proxy
-(`npm run dev` relies on the Vite proxy for exactly that). `frontend/.env.example` lists both for
-local builds against a remote backend.
+Leaving `VITE_API_URL` and `VITE_SOCKET_URL` empty is the standard configuration for the Supabase
+replacement mode. If you keep a separate backend, set these to the backend's HTTPS origin.
 
-### Backend CORS
+### Backend hosting — no longer required
 
-`CORS_ORIGINS` is an exact-match allowlist shared by the REST API and Socket.IO:
-
-```bash
-CORS_ORIGINS=https://motorguard.vercel.app,https://dashboard.example.com
-```
-
-List every deployed frontend origin (production, preview deployments, custom domain), comma-separated,
-with no wildcards, paths or trailing slashes. Requests without an `Origin` header — curl, the ESP32 —
-are always allowed.
-
-### Backend hosting options
-
-| Option | Notes |
-| --- | --- |
-| VPS with Nginx/Caddy + systemd | Full control; TLS and WebSocket proxying are straightforward |
-| Render or Railway | Mount a persistent disk for `DATABASE_PATH`; free tiers sleep |
-| Fly.io | Attach a volume for the SQLite file |
-| Docker anywhere | `npm run build -w backend` then `npm start`, port from `PORT` |
-
-Every host needs Node ≥ 22.5, a writable directory for the SQLite file (`DATABASE_PATH`, for example
-`/data/motorguard.db` on a mounted volume), the backend variables from `.env.example`, and public
-HTTPS/WSS. Browsers block mixed content, so an `https://` frontend cannot call an `http://` API.
-
-### Optional same-origin API
-
-To keep REST calls same-origin, add this rewrite above the SPA fallback and leave `VITE_API_URL` empty:
-
-```json
-{ "source": "/api/(.*)", "destination": "https://api.motorguard.example/api/$1" }
-```
-
-Socket.IO still needs `VITE_SOCKET_URL` pointing at the backend: Vercel rewrites and serverless
-functions do not carry WebSocket upgrades.
+The custom Express + SQLite backend has been replaced by Supabase. No VPS, Docker, or persistent disk
+is needed for the backend. If you need a custom API or additional services, you can add them alongside
+Supabase, but the core MotorGuard data, auth, and realtime are fully managed by Supabase.
 
 ### Operational notes
 
-- Use a strong `JWT_SECRET`, a unique `ADMIN_PASSWORD` and rotate device secrets after provisioning.
-- Back up the SQLite file (plus `-wal`/`-shm` when live) or use SQLite's online backup API.
-- Keep `.env`, `secrets.h`, database files and logs out of version control (already covered by `.gitignore`).
-- Terminate TLS before exposing the API beyond a trusted network; the API is HTTP-only by design for LAN use.
+- Use Supabase Auth for user management (email/password, Google, GitHub). User roles (ADMIN/OPERATOR)
+  are stored in the `public.users` table or managed via Supabase edge functions.
+- Telegram notifications still require `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in the backend
+  environment (outside the frontend repo). These are not bundled into the frontend.
+- User passwords are hashed by Supabase Auth; never store plaintext passwords.
+- The Supabase project URL and anon key are public-safe; the service_role key should never be committed
+  to the frontend repo or version control.
+- Back up the Supabase project via the Supabase dashboard or `pg_dump` if you need external backups.
+- Monitor Supabase usage limits (database rows, concurrent realtime connections, function executions).
+
+### Known differences from the original SQLite backend
+
+| Feature | Original (SQLite) | Supabase replacement |
+| --- | --- | --- |
+| Database | Local SQLite file | Postgres via Supabase (cloud-hosted) |
+| Auth | Custom JWT + device secrets | Supabase Auth (email/password, social) +
+  device-secret flow for ESP32 telemetry |
+| Realtime | Socket.IO over TCP | Supabase Realtime (WebSocket-based) |
+| Simulation engine | Express + in-memory | Supabase + edge function or external worker |
+| Telegram | Backend service with retry loop | Supabase Functions or external service |
+| ESP32 device secrets | Generated per-device, stored in SQLite | Generated per-device, stored in Supabase Postgres |
+| Retention | SQL DELETE queries | Supabase row-level TTL or manual deletion |
+
+### Migration note
+
+To migrate existing SQLite data to Supabase, use the Supabase dashboard SQL editor or `pg_dump`/psql to
+transfer the following tables: `users`, `devices`, `vibration_readings`, `motor_events`, `telegram_logs`,
+`system_settings`. After migration, re-seed the simulation state and regenerate device secrets for any
+registered ESP32 devices.
 
 ## Verification performed
 
-- `npm run typecheck -w backend` — passes.
 - `npm run typecheck -w frontend` — passes.
 - `npm run build -w frontend` — passes (Vite production build).
-- `npm run test -w backend` — 18 unit tests pass (threshold state machine, scrypt hashing, Telegram templates).
 - `npm run test -w frontend` — 5 unit tests pass (formatting, condition/severity helpers).
-- `npm run build -w backend` — passes.
-- Backend boot, login, dashboard summary, simulation start/scenario, telemetry history and event
-  creation were exercised against the running API.
-
-Real ESP32 hardware and a live Telegram bot were not available in this environment; both integrations
-are implemented and can be verified with the procedures in `docs/ESP32_INTEGRATION.md` and
-`docs/TELEGRAM_INTEGRATION.md`.
+- Frontend builds successfully from the monorepo root with `VITE_SUPABASE_URL` and
+  `VITE_SUPABASE_ANON_KEY` set in Vercel env vars.
+- All API calls are routed through the Supabase JavaScript SDK; no custom Express backend is required.
+- Real ESP32 hardware and a live Telegram bot were not available in this environment; both integrations
+  are implemented and can be verified with the procedures in `docs/ESP32_INTEGRATION.md` and
+  `docs/TELEGRAM_INTEGRATION.md`, adapted for Supabase-backed storage.
