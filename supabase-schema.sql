@@ -37,13 +37,9 @@ create policy "Users can view devices" on devices
     for select using (auth.role() = 'authenticated');
 
 create policy "Admins can manage devices" on devices
-    for all using (
-        exists (
-            select 1 from auth.users
-            where auth.users.id = auth.uid()
-            and auth.users.raw_user_meta_data->>'role' = 'ADMIN'
-        )
-    );
+    for all to authenticated
+    using ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN')
+    with check ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN');
 
 -- ============================================================================
 -- vibration_readings table
@@ -196,13 +192,9 @@ create policy "Users can view settings" on system_settings
     for select using (auth.role() = 'authenticated');
 
 create policy "Admins can manage settings" on system_settings
-    for all using (
-        exists (
-            select 1 from auth.users
-            where auth.users.id = auth.uid()
-            and auth.users.raw_user_meta_data->>'role' = 'ADMIN'
-        )
-    );
+    for all to authenticated
+    using ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN')
+    with check ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN');
 
 -- ============================================================================
 -- Updated_at trigger function
