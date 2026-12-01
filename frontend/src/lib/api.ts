@@ -765,7 +765,7 @@ export const api = {
     const { data, error } = await supabase
       .from('system_settings')
       .select('setting_key, setting_value')
-      .or('setting_key=telegramEnabled,setting_key=telegramCooldownSeconds,setting_key=telegramNotifyRecovery,setting_key=telegramNotifyDeviceOffline,setting_key=telegramNotifySimulated');
+      .in('setting_key', ['telegramEnabled', 'telegramCooldownSeconds', 'telegramNotifyRecovery', 'telegramNotifyDeviceOffline', 'telegramNotifySimulated']);
 
     if (error) throw new ApiError(500, 'TELEGRAM_ERROR', error.message || 'Failed to load telegram status.');
 
@@ -914,7 +914,7 @@ export const api = {
     const { data, error } = await supabase
       .from('system_settings')
       .select('setting_key, setting_value')
-      .or('setting_key=simulationEnabled,setting_key=simulationMode,setting_key=simulationScenario');
+      .in('setting_key', ['simulationEnabled', 'simulationMode', 'simulationScenario', 'simulationDisconnected']);
 
     if (error) throw new ApiError(500, 'SIMULATION_ERROR', error.message || 'Failed to load simulation status.');
 
