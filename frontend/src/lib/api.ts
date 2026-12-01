@@ -539,7 +539,16 @@ export const api = {
   // ========================================================================
 
   createDevice: async (device: { deviceName: string; deviceIdentifier: string; motorName: string; firmwareVersion: string }): Promise<Device> => {
-    const { data, error } = (await supabase.from('devices').insert([device]).select('*').single()) as { data: { id: string; device_name: string; device_identifier: string; status: string; firmware_version: string; last_seen: string; wifi_rssi: number | null; motor_name: string; source: 'HARDWARE' | 'SIMULATED'; created_at: string; updated_at: string } | null; error: any };
+    // Map the form's camelCase fields onto the snake_case table columns.
+    const payload = {
+      device_name: device.deviceName,
+      device_identifier: device.deviceIdentifier,
+      motor_name: device.motorName || 'Main Test Motor',
+      firmware_version: device.firmwareVersion || null,
+      status: 'OFFLINE',
+      source: 'HARDWARE',
+    };
+    const { data, error } = (await supabase.from('devices').insert([payload]).select('*').single()) as { data: { id: string; device_name: string; device_identifier: string; status: string; firmware_version: string; last_seen: string; wifi_rssi: number | null; motor_name: string; source: 'HARDWARE' | 'SIMULATED'; created_at: string; updated_at: string } | null; error: any };
     if (error) throw new ApiError(500, 'DEVICES_ERROR', error.message || 'Failed to create device.');
     if (!data) throw new ApiError(500, 'DEVICES_ERROR', 'Device creation returned no data.');
     return {
@@ -560,7 +569,14 @@ export const api = {
   },
 
   updateDevice: async (id: string, device: { deviceName?: string; deviceIdentifier?: string; motorName?: string; firmwareVersion?: string }): Promise<Device> => {
-    const { data, error } = (await supabase.from('devices').update(device).eq('id', id).select('*').single()) as { data: { id: string; device_name: string; device_identifier: string; status: string; firmware_version: string; last_seen: string; wifi_rssi: number | null; motor_name: string; source: 'HARDWARE' | 'SIMULATED'; created_at: string; updated_at: string } | null; error: any };
+    // Map the form's camelCase fields onto the snake_case table columns.
+    const payload: Record<string, unknown> = {};
+    if (device.deviceName !== undefined) payload.device_name = device.deviceName;
+    if (device.deviceIdentifier !== undefined) payload.device_identifier = device.deviceIdentifier;
+    if (device.motorName !== undefined) payload.motor_name = device.motorName;
+    if (device.firmwareVersion !== undefined) payload.firmware_version = device.firmwareVersion;
+
+    const { data, error } = (await supabase.from('devices').update(payload).eq('id', id).select('*').single()) as { data: { id: string; device_name: string; device_identifier: string; status: string; firmware_version: string; last_seen: string; wifi_rssi: number | null; motor_name: string; source: 'HARDWARE' | 'SIMULATED'; created_at: string; updated_at: string } | null; error: any };
     if (error) throw new ApiError(500, 'DEVICES_ERROR', error.message || 'Failed to update device.');
     if (!data) throw new ApiError(500, 'DEVICES_ERROR', 'Device update returned no data.');
     return {
