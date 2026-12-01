@@ -18,6 +18,13 @@ import type {
 
 // Supabase client — initialized in supabase.ts via createClient()
 import { supabase } from './supabase';
+import {
+  latestSimulatedCondition,
+  nextVibrationValue,
+  resolveSimulationDevice,
+  runSimulationTick,
+  type Scenario,
+} from './simulation';
 
 export class ApiError extends Error {
   status: number;
@@ -83,16 +90,8 @@ export const api = {
     // 1. Get latest device + reading + events
     const { data: deviceData, error: devError } = await supabase
       .from('devices')
-      .select(
-        `
-      *,
-      vibration_readings (*),
-      motor_events (*)
-    `,
-        { count: 'exact' }
-      )
-      .order('created_at', { ascending: false })
-      .limit(1);
+      .select('*')
+      .order('created_at', { ascending: false });
 
     if (devError) throw new ApiError(500, 'DASHBOARD_ERROR', devError.message || 'Failed to load dashboard.');
 
@@ -134,8 +133,15 @@ export const api = {
       return prev; // hysteresis
     };
 
-    // 6. Latest reading
-    const latestReadingObj = simDevice.vibration_readings?.[0] || null;
+    // 6. Latest reading for the selected device (one row, newest first)
+    const latestReadingObj = simDevice.id
+      ? ((await supabase
+          .from('vibration_readings')
+          .select('*')
+          .eq('device_id', simDevice.id)
+          .order('timestamp', { ascending: false })
+          .limit(1)).data?.[0] ?? null)
+      : null;
     const mapCondition = (c: string | null): 'NORMAL' | 'WARNING' | 'CRITICAL' | 'UNKNOWN' => {
       if (!c) return 'UNKNOWN';
       if (c === 'NORMAL' || c === 'WARNING' || c === 'CRITICAL') return c as any;
@@ -172,6 +178,11 @@ export const api = {
       .eq('status', 'ACTIVE');
 
     if (evtError) throw new ApiError(500, 'DASHBOARD_ERROR', evtError.message || 'Failed to count events.');
+
+    const [{ count: warningEventCount }, { count: criticalEventCount }] = await Promise.all([
+      supabase.from('motor_events').select('*', { count: 'exact', head: true }).eq('status', 'ACTIVE').eq('event_type', 'WARNING'),
+      supabase.from('motor_events').select('*', { count: 'exact', head: true }).eq('status', 'ACTIVE').eq('event_type', 'CRITICAL'),
+    ]);
 
     // 9. Recent events (last 8)
     const { data: recentEvents, error: recentEventsError } = await supabase
@@ -240,8 +251,8 @@ export const api = {
       thresholds,
       counters: {
         readings: readingsCount ?? 0,
-        warningEvents: 0,
-        criticalEvents: 0,
+        warningEvents: warningEventCount ?? 0,
+        criticalEvents: criticalEventCount ?? 0,
         activeEvents: activeEventsCount ?? 0,
         telegramSent: 0,
         telegramFailed: 0,
@@ -256,11 +267,13 @@ export const api = {
         configured: telegramEnabled,
         lastDelivery: null,
       },
-      simulation: { running: false, mode: 'NORMAL' },
+      simulation: { running: settingsObj.simulationEnabled === 'true', mode: settingsObj.simulationMode || 'NORMAL' },
       recentEvents: mappedRecentEvents,
       recentTelegramLogs: [],
       offlineTimeoutSeconds: Number(settingsObj.offlineTimeoutSeconds ?? 60),
-      dataFreshnessSeconds: latestReadingObj ? 0 : Infinity,
+      dataFreshnessSeconds: latestReadingObj?.timestamp
+        ? Math.max(0, Math.round((Date.now() - new Date(latestReadingObj.timestamp).getTime()) / 1000))
+        : Infinity,
       source: simDevice.source as 'HARDWARE' | 'SIMULATED',
     };
   },
@@ -914,7 +927,7 @@ export const api = {
     const { data, error } = await supabase
       .from('system_settings')
       .select('setting_key, setting_value')
-      .in('setting_key', ['simulationEnabled', 'simulationMode', 'simulationScenario', 'simulationDisconnected']);
+      .in('setting_key', ['simulationEnabled', 'simulationMode', 'simulationScenario', 'simulationDisconnected', 'simulationIntervalMs']);
 
     if (error) throw new ApiError(500, 'SIMULATION_ERROR', error.message || 'Failed to load simulation status.');
 
@@ -923,19 +936,36 @@ export const api = {
       return acc;
     }, {} as Record<string, string>) || {};
 
+    const [deviceRes, lastReadingRes] = await Promise.all([
+      supabase
+        .from('devices')
+        .select('id, device_identifier, status')
+        .eq('source', 'SIMULATED')
+        .order('created_at', { ascending: true })
+        .limit(1),
+      supabase
+        .from('vibration_readings')
+        .select('timestamp')
+        .eq('source', 'SIMULATED')
+        .order('timestamp', { ascending: false })
+        .limit(1),
+    ]);
+
+    const simDevice = deviceRes.data?.[0];
+    const enabled = obj.simulationEnabled === 'true';
     const availableModes = ['NORMAL', 'RAMP_UP', 'WARNING', 'CRITICAL', 'SPIKE', 'RECOVERY'];
 
     return {
-      enabled: obj.simulationEnabled === 'true',
-      running: false,
+      enabled,
+      running: enabled,
       disconnected: obj.simulationDisconnected === 'true',
       mode: obj.simulationMode || 'NORMAL',
       scenario: obj.simulationScenario || 'NORMAL',
-      deviceId: '',
-      deviceIdentifier: '',
-      deviceStatus: 'OFFLINE',
-      intervalMs: 2000,
-      lastTickAt: null,
+      deviceId: simDevice?.id ?? '',
+      deviceIdentifier: simDevice?.device_identifier ?? '',
+      deviceStatus: (simDevice?.status as 'ONLINE' | 'OFFLINE') ?? 'OFFLINE',
+      intervalMs: Number(obj.simulationIntervalMs ?? 2000),
+      lastTickAt: lastReadingRes.data?.[0]?.timestamp ?? null,
       availableModes,
     };
   },
@@ -944,7 +974,15 @@ export const api = {
     await supabase.from('system_settings').upsert([
       { setting_key: 'simulationEnabled', setting_value: 'true' },
       { setting_key: 'simulationMode', setting_value: mode },
+      { setting_key: 'simulationScenario', setting_value: mode },
+      { setting_key: 'simulationDisconnected', setting_value: 'false' },
     ]);
+    // Emit a sample straight away so the dashboard reacts before the first tick.
+    try {
+      await api.simulationStep();
+    } catch {
+      // The engine loop retries on its own.
+    }
     return api.simulationStatus();
   },
 
@@ -975,20 +1013,33 @@ export const api = {
   },
 
   simulationStep: async (vibrationValue?: number): Promise<SimulationStatus & { lastResult: unknown }> => {
-    await api.simulationStatus();
-    return {
-      enabled: true,
-      running: true,
-      disconnected: false,
-      mode: 'NORMAL',
-      scenario: 'NORMAL',
-      deviceId: '',
-      deviceIdentifier: '',
-      deviceStatus: 'ONLINE',
-      intervalMs: 2000,
-      lastTickAt: new Date().toISOString(),
-      availableModes: ['NORMAL', 'RAMP_UP', 'WARNING', 'CRITICAL', 'SPIKE', 'RECOVERY'],
-      lastResult: { vibrationValue, condition: 'WARNING' },
-    };
+    const status = await api.simulationStatus();
+    const device = await resolveSimulationDevice(true);
+    if (!device) {
+      throw new ApiError(
+        409,
+        'SIMULATION_ERROR',
+        'No device is available for simulated telemetry (creating one requires the ADMIN role).',
+      );
+    }
+
+    let thresholds = { warning: 1800, fault: 2800, recovery: 1700 };
+    try {
+      const { settings } = await api.settings();
+      thresholds = {
+        warning: settings.warningThreshold,
+        fault: settings.faultThreshold,
+        recovery: settings.recoveryThreshold,
+      };
+    } catch {
+      // Keep the defaults above.
+    }
+
+    const scenario = (status.scenario || status.mode || 'NORMAL') as Scenario;
+    const value = vibrationValue ?? nextVibrationValue(scenario, thresholds.recovery * 0.65, thresholds);
+    const prevCondition = await latestSimulatedCondition(device.id);
+    const lastResult = await runSimulationTick({ device, value, thresholds, prevCondition, scenario });
+
+    return { ...(await api.simulationStatus()), lastResult };
   },
 };

@@ -7,6 +7,7 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { useRealtime } from '../contexts/RealtimeContext';
 import { useTheme } from '../contexts/ThemeContext';
+import { useSimulationEngine } from '../hooks/useSimulationEngine';
 import { cn } from '../lib/utils';
 
 const NAV = [
@@ -35,6 +36,7 @@ export function Layout({ children }: { children: ReactNode }) {
   const { user, logout } = useAuth();
   const { state } = useRealtime();
   const { theme, setTheme, resolved } = useTheme();
+  useSimulationEngine();
   const [mobileOpen, setMobileOpen] = useState(false);
   const location = useLocation();
   const title = TITLES[location.pathname] ?? 'MotorGuard';
