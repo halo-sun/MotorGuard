@@ -51,7 +51,7 @@ export const api = {
     if (error) throw new ApiError(401, 'AUTH_ERROR', error.message || 'Login failed.');
     if (!data?.session?.access_token) throw new ApiError(401, 'AUTH_ERROR', 'No access token.');
     localStorage.setItem('motorguard.token', data.session.access_token);
-    return { token: data.session.access_token, user: { id: data.user.id, username: data.user.email ?? data.user.id, role: data.user.user_metadata?.role as 'ADMIN' | 'OPERATOR' ?? 'OPERATOR', createdAt: new Date().toISOString() } as User };
+    return { token: data.session.access_token, user: { id: data.user.id, username: data.user.email ?? data.user.id, role: (data.user.app_metadata?.role ?? data.user.user_metadata?.role ?? 'OPERATOR') as 'ADMIN' | 'OPERATOR', createdAt: new Date().toISOString() } as User };
   },
 
   me: async (): Promise<{ user: User }> => {
@@ -64,7 +64,7 @@ export const api = {
       user: {
         id: u.id,
         username: u.email ?? u.id,
-        role: u.user_metadata?.role as 'ADMIN' | 'OPERATOR' ?? 'OPERATOR',
+        role: (u.app_metadata?.role ?? u.user_metadata?.role ?? 'OPERATOR') as 'ADMIN' | 'OPERATOR',
         createdAt,
       },
     };

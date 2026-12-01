@@ -34,12 +34,20 @@ create index if not exists idx_devices_source on devices(source);
 alter table devices enable row level security;
 
 create policy "Users can view devices" on devices
-    for select using (auth.role() = 'authenticated');
+    for select using ((select auth.jwt() ->> 'role') = 'authenticated');
 
-create policy "Admins can manage devices" on devices
-    for all to authenticated
-    using ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN')
-    with check ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN');
+create policy "Admins can insert devices" on devices
+    for insert to authenticated
+    with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
+
+create policy "Admins can update devices" on devices
+    for update to authenticated
+    using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN')
+    with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
+
+create policy "Admins can delete devices" on devices
+    for delete to authenticated
+    using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
 
 -- ============================================================================
 -- vibration_readings table
@@ -69,7 +77,7 @@ create index if not exists idx_vibration_readings_source on vibration_readings(s
 alter table vibration_readings enable row level security;
 
 create policy "Users can view readings" on vibration_readings
-    for select using (auth.role() = 'authenticated');
+    for select using ((select auth.jwt() ->> 'role') = 'authenticated');
 
 create policy "System can insert readings" on vibration_readings
     for insert with check (true); -- Allow inserts from ESP32/simulation
@@ -114,10 +122,11 @@ create index if not exists idx_motor_events_source on motor_events(source);
 alter table motor_events enable row level security;
 
 create policy "Users can view events" on motor_events
-    for select using (auth.role() = 'authenticated');
+    for select using ((select auth.jwt() ->> 'role') = 'authenticated');
 
 create policy "Users can acknowledge events" on motor_events
-    for update using (auth.role() = 'authenticated')
+    for update to authenticated
+    using ((select auth.jwt() ->> 'role') = 'authenticated')
     with check (status in ('ACKNOWLEDGED', 'RESOLVED'));
 
 create policy "System can insert events" on motor_events
@@ -152,13 +161,13 @@ create index if not exists idx_telegram_logs_notification_type on telegram_logs(
 alter table telegram_logs enable row level security;
 
 create policy "Users can view telegram logs" on telegram_logs
-    for select using (auth.role() = 'authenticated');
+    for select using ((select auth.jwt() ->> 'role') = 'authenticated');
 
 create policy "System can insert telegram logs" on telegram_logs
     for insert with check (true); -- Allow inserts from backend
 
 create policy "Users can update telegram logs" on telegram_logs
-    for update using (auth.role() = 'authenticated');
+    for update using ((select auth.jwt() ->> 'role') = 'authenticated');
 
 -- ============================================================================
 -- system_settings table
@@ -189,12 +198,20 @@ on conflict (setting_key) do nothing;
 alter table system_settings enable row level security;
 
 create policy "Users can view settings" on system_settings
-    for select using (auth.role() = 'authenticated');
+    for select using ((select auth.jwt() ->> 'role') = 'authenticated');
 
-create policy "Admins can manage settings" on system_settings
-    for all to authenticated
-    using ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN')
-    with check ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN');
+create policy "Admins can insert settings" on system_settings
+    for insert to authenticated
+    with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
+
+create policy "Admins can update settings" on system_settings
+    for update to authenticated
+    using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN')
+    with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
+
+create policy "Admins can delete settings" on system_settings
+    for delete to authenticated
+    using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
 
 -- ============================================================================
 -- Updated_at trigger function

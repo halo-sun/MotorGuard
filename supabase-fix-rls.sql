@@ -1,32 +1,112 @@
--- FIX: "permission denied for table users"
+-- Fixes for the Supabase linter:
+--   * RLS references user metadata      (public.devices, public.system_settings)
+--   * Multiple Permissive Policies      (same tables)
+--   * Auth RLS Initialization Plan      (policies re-evaluating auth.* per row)
 --
--- Cause: the original policies checked the admin role with
---     exists (select 1 from auth.users where ...)
--- A policy expression is evaluated as the signed-in role (authenticated), which
--- has no SELECT permission on auth.users, so every read of devices / settings
--- fails with "permission denied for table users".
+-- Why: raw_user_meta_data is writable by the signed-in user through
+-- supabase.auth.updateUser({ data: ... }). An RLS policy that trusts it lets any
+-- user grant themselves the ADMIN role. Authorisation must use app_metadata,
+-- which only the service_role key can write.
 --
--- Fix: read the role from the JWT claims instead (no table access). The role
--- lives in raw_user_meta_data, which Supabase exposes as user_metadata in the
--- token issued at sign-in.
---
--- Run in Supabase → SQL Editor → New Query.
--- After running: sign out and sign in again, then reload the dashboard.
+-- Run in Supabase → SQL Editor → New Query. Safe to run more than once.
+-- Afterwards: sign out and sign in again (app_metadata is copied into the access
+-- token at sign-in), then reload the app.
 
+-- ============================================================================
+-- 1. Move existing roles from user_metadata to app_metadata
+-- ============================================================================
+update auth.users
+set raw_app_meta_data =
+      coalesce(raw_app_meta_data, '{}'::jsonb)
+      || jsonb_build_object('role', coalesce(raw_app_meta_data->>'role', raw_user_meta_data->>'role'))
+where raw_user_meta_data ? 'role'
+  and coalesce(raw_app_meta_data->>'role', '') = '';
+
+-- ============================================================================
+-- 2. Strip the role from user_metadata so it can no longer be edited or trusted
+-- ============================================================================
+update auth.users
+set raw_user_meta_data = raw_user_meta_data - 'role'
+where raw_user_meta_data ? 'role';
+
+-- ============================================================================
+-- 3. Replace the policies on public.devices
+-- ============================================================================
 drop policy if exists "Admins can manage devices" on devices;
-create policy "Admins can manage devices" on devices
-    for all to authenticated
-    using ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN')
-    with check ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN');
+drop policy if exists "Admins can insert devices" on devices;
+drop policy if exists "Admins can update devices" on devices;
+drop policy if exists "Admins can delete devices" on devices;
 
+create policy "Admins can insert devices" on devices
+    for insert to authenticated
+    with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
+
+create policy "Admins can update devices" on devices
+    for update to authenticated
+    using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN')
+    with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
+
+create policy "Admins can delete devices" on devices
+    for delete to authenticated
+    using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
+
+-- ============================================================================
+-- 4. Replace the policies on public.system_settings
+-- ============================================================================
 drop policy if exists "Admins can manage settings" on system_settings;
-create policy "Admins can manage settings" on system_settings
-    for all to authenticated
-    using ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN')
-    with check ((auth.jwt() -> 'user_metadata' ->> 'role') = 'ADMIN');
+drop policy if exists "Admins can insert settings" on system_settings;
+drop policy if exists "Admins can update settings" on system_settings;
+drop policy if exists "Admins can delete settings" on system_settings;
 
--- Verify: list the policies on these two tables.
-select schemaname, tablename, policyname, cmd, qual
+create policy "Admins can insert settings" on system_settings
+    for insert to authenticated
+    with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
+
+create policy "Admins can update settings" on system_settings
+    for update to authenticated
+    using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN')
+    with check ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
+
+create policy "Admins can delete settings" on system_settings
+    for delete to authenticated
+    using ((select auth.jwt() -> 'app_metadata' ->> 'role') = 'ADMIN');
+
+-- ============================================================================
+-- 5. Read policies: cache auth.jwt() once per statement instead of per row
+-- ============================================================================
+drop policy if exists "Users can view devices" on devices;
+create policy "Users can view devices" on devices
+    for select to authenticated
+    using ((select auth.jwt() ->> 'role') = 'authenticated');
+
+drop policy if exists "Users can view readings" on vibration_readings;
+create policy "Users can view readings" on vibration_readings
+    for select to authenticated
+    using ((select auth.jwt() ->> 'role') = 'authenticated');
+
+drop policy if exists "Users can view events" on motor_events;
+create policy "Users can view events" on motor_events
+    for select to authenticated
+    using ((select auth.jwt() ->> 'role') = 'authenticated');
+
+drop policy if exists "Users can view telegram logs" on telegram_logs;
+create policy "Users can view telegram logs" on telegram_logs
+    for select to authenticated
+    using ((select auth.jwt() ->> 'role') = 'authenticated');
+
+drop policy if exists "Users can view settings" on system_settings;
+create policy "Users can view settings" on system_settings
+    for select to authenticated
+    using ((select auth.jwt() ->> 'role') = 'authenticated');
+
+-- ============================================================================
+-- 6. Verify
+-- ============================================================================
+select email, raw_app_meta_data ->> 'role' as role, raw_user_meta_data
+from auth.users
+order by created_at desc;
+
+select schemaname, tablename, policyname, cmd
 from pg_policies
 where schemaname = 'public'
   and tablename in ('devices', 'vibration_readings', 'motor_events',

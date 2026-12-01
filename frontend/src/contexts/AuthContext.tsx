@@ -2,6 +2,18 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { supabase } from '../lib/supabase';
 import type { User } from '../types';
 
+type Role = 'ADMIN' | 'OPERATOR';
+
+// Authorisation lives in app_metadata, which only the service role can write.
+// user_metadata is user-editable, so it is a display-only fallback.
+function roleFrom(account: {
+  app_metadata?: Record<string, unknown>;
+  user_metadata?: Record<string, unknown>;
+}): Role {
+  const raw = account.app_metadata?.role ?? account.user_metadata?.role;
+  return raw === 'ADMIN' ? 'ADMIN' : 'OPERATOR';
+}
+
 interface AuthContextValue {
   user: User | null;
   token: string | null;
@@ -37,7 +49,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setUser({
           id: user.id,
           username: user.email ?? user.id,
-          role: 'ADMIN', // role is determined by user metadata or separate flag
+          role: roleFrom(user),
           createdAt: new Date().toISOString(),
         });
       }
@@ -60,7 +72,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser({
         id: data.user.id,
         username: data.user.email ?? data.user.id,
-        role: 'ADMIN',
+        role: roleFrom(data.user),
         createdAt: new Date().toISOString(),
       });
     }
