@@ -110,6 +110,7 @@ export const api = {
     }, {} as Record<string, string>) || {};
 
     // 3. Select the device that matches the active data mode
+    const offlineTimeoutSeconds = Number(settingsObj.offlineTimeoutSeconds ?? 60);
     const dataMode: DataMode = settingsObj.dataMode === 'SIMULATION' ? 'SIMULATION' : 'REALTIME';
     const preferredSource: Source = dataMode === 'SIMULATION' ? 'SIMULATED' : 'HARDWARE';
     const devices = deviceData ?? [];
@@ -137,6 +138,31 @@ export const api = {
       return prev; // hysteresis
     };
 
+    // 5b. Connectivity is derived from telemetry, not from devices.status:
+    //     the ESP32 writes readings straight to Supabase and never touches the
+    //     devices row, so status/last_seen there stay stale forever.
+    const newestTelemetryByDevice = new Map<string, string>();
+    await Promise.all(
+      devices.map(async (d: any) => {
+        if (!d?.id) return;
+        const { data } = await supabase
+          .from('vibration_readings')
+          .select('timestamp')
+          .eq('device_id', d.id)
+          .order('timestamp', { ascending: false })
+          .limit(1);
+        const ts = data?.[0]?.timestamp;
+        if (ts) newestTelemetryByDevice.set(d.id, ts);
+      }),
+    );
+
+    const isDeviceOnline = (deviceId: string): boolean => {
+      const newest = newestTelemetryByDevice.get(deviceId);
+      if (!newest) return false;
+      const ageSeconds = (Date.now() - new Date(newest).getTime()) / 1000;
+      return ageSeconds <= offlineTimeoutSeconds;
+    };
+
     // 6. Latest reading for the selected device (one row, newest first)
     const latestReadingObj = simDevice.id
       ? ((await supabase
@@ -159,14 +185,14 @@ export const api = {
       condition = evaluateCondition(vibValue, 'NORMAL') as any;
     }
 
-    // 7. Device DTO
+    // 7. Device DTO — status and lastSeen both come from the newest reading
     const deviceDto = (d: any): Device => ({
       id: d.id,
       deviceName: d.device_name || '—',
       deviceIdentifier: d.device_identifier || '—',
-      status: d.status || 'OFFLINE',
+      status: isDeviceOnline(d.id) ? 'ONLINE' : 'OFFLINE',
       firmwareVersion: d.firmware_version || '—',
-      lastSeen: d.last_seen || '',
+      lastSeen: newestTelemetryByDevice.get(d.id) || '',
       wifiRssi: d.wifi_rssi ?? null,
       motorName: d.motor_name || 'Main Test Motor',
       source: d.source as 'HARDWARE' | 'SIMULATED',
@@ -264,8 +290,8 @@ export const api = {
       },
       devices: {
         total: devices.length,
-        online: devices.filter((d: any) => d.status === 'ONLINE').length,
-        offline: devices.filter((d: any) => d.status === 'OFFLINE').length,
+        online: devices.filter((d: any) => isDeviceOnline(d.id)).length,
+        offline: devices.filter((d: any) => !isDeviceOnline(d.id)).length,
       },
       telegram: {
         enabled: telegramEnabled,
@@ -275,7 +301,7 @@ export const api = {
       simulation: { running: settingsObj.simulationEnabled === 'true', mode: settingsObj.simulationMode || 'NORMAL' },
       recentEvents: mappedRecentEvents,
       recentTelegramLogs: [],
-      offlineTimeoutSeconds: Number(settingsObj.offlineTimeoutSeconds ?? 60),
+      offlineTimeoutSeconds,
       dataFreshnessSeconds: latestReadingObj?.timestamp
         ? Math.max(0, Math.round((Date.now() - new Date(latestReadingObj.timestamp).getTime()) / 1000))
         : Infinity,

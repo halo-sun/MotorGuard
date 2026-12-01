@@ -49,7 +49,9 @@ export function DashboardPage() {
     );
   }
 
-  const condition = summary.condition === 'UNKNOWN' && summary.device.status === 'OFFLINE' ? 'OFFLINE' : summary.condition;
+  // Connectivity is derived server-side from the newest reading, so a stale device
+  // can never keep showing a live-looking condition.
+  const condition = summary.device.status === 'OFFLINE' ? 'OFFLINE' : summary.condition;
   const tone = conditionTone(condition);
   const latest = summary.latestReading;
   const stale = summary.dataFreshnessSeconds > summary.offlineTimeoutSeconds;
@@ -110,7 +112,13 @@ export function DashboardPage() {
           label="ESP32 connectivity"
           value={summary.device.status}
           tone={summary.device.status === 'ONLINE' ? 'normal' : 'neutral'}
-          hint={stale ? `No valid data for ${summary.dataFreshnessSeconds}s` : `last seen ${relativeTime(summary.device.lastSeen)}`}
+          hint={
+            !summary.device.lastSeen
+              ? 'No telemetry received yet'
+              : stale
+                ? `No valid data for ${summary.dataFreshnessSeconds}s`
+                : `last seen ${relativeTime(summary.device.lastSeen)}`
+          }
           icon={<Cpu size={15} />}
         />
       </div>
