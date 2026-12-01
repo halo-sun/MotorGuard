@@ -216,12 +216,15 @@ export interface RawEvent {
 export interface Diagnostics {
   id: string;
   deviceIdentifier: string;
-  currentVibration: number;
-  peakVibration: number;
-  avgVibration: number;
-  status: 'ONLINE' | 'OFFLINE' | 'WARNING' | 'CRITICAL';
-  lastReading: string;
-  uptime: number;
+  /** Derived from the newest stored reading, never from devices.status. */
+  connected: boolean;
+  lastSeenAgeSeconds: number | null;
+  offlineTimeoutSeconds: number;
+  readingsLast24h: number;
+  eventsLast24h: number;
+  activeEvents: number;
+  lastReading: { rawAdc: number | null; vibrationValue: number; condition: string; timestamp: string } | null;
+  checks: Array<{ name: string; status: 'ok' | 'warn' | 'error'; detail: string }>;
 }
 
 export interface Stats {

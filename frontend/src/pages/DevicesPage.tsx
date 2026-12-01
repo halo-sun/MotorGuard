@@ -9,17 +9,6 @@ import { Button, EmptyState, ErrorNote, Field, Input, Modal, PageHeader, Panel, 
 import { cn, formatDateTime, formatNumber, relativeTime } from '../lib/utils';
 import type { Device } from '../types';
 
-interface Diagnostics {
-  connected: boolean;
-  lastSeenAgeSeconds: number;
-  offlineTimeoutSeconds: number;
-  readingsLast24h: number;
-  eventsLast24h: number;
-  activeEvents: number;
-  lastReading: { rawAdc: number | null; vibrationValue: number; condition: string; timestamp: string } | null;
-  checks: Array<{ name: string; status: 'ok' | 'warn' | 'error'; detail: string }>;
-}
-
 export function DevicesPage() {
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -39,7 +28,7 @@ export function DevicesPage() {
   const devicesQuery = useQuery({ queryKey: ['devices'], queryFn: api.devices, refetchInterval: 10000 });
   const diagnosticsQuery = useQuery({
     queryKey: ['devices', 'diagnostics', diagDevice?.id],
-    queryFn: () => api.diagnostics(diagDevice!.id) as unknown as Promise<Diagnostics>,
+    queryFn: () => api.diagnostics(diagDevice!.id),
     enabled: Boolean(diagDevice),
   });
 
@@ -111,7 +100,7 @@ export function DevicesPage() {
       {devicesQuery.error ? <ErrorNote message="Unable to load devices." onRetry={() => devicesQuery.refetch()} /> : null}
 
       <Panel>
-        <PanelHeader title="Registered devices" subtitle="A device is ONLINE only while telemetry or heartbeats arrive within the offline timeout." />
+        <PanelHeader title="Registered devices" subtitle="A device is ONLINE only while readings arrive within the offline timeout. Connectivity is derived from the newest stored reading, not the device row." />
         {devicesQuery.isLoading ? (
           <div className="flex justify-center py-10"><Spinner /></div>
         ) : devices.length === 0 ? (
@@ -308,7 +297,14 @@ export function DevicesPage() {
           <div className="space-y-3 text-xs">
             <div className="grid grid-cols-2 gap-2">
               <Info label="Connected" value={diagnosticsQuery.data.connected ? 'yes' : 'no'} />
-              <Info label="Last contact" value={`${diagnosticsQuery.data.lastSeenAgeSeconds}s ago`} />
+              <Info
+                label="Last contact"
+                value={
+                  diagnosticsQuery.data.lastSeenAgeSeconds === null
+                    ? 'never'
+                    : `${diagnosticsQuery.data.lastSeenAgeSeconds}s ago`
+                }
+              />
               <Info label="Readings 24h" value={formatNumber(diagnosticsQuery.data.readingsLast24h)} />
               <Info label="Events 24h" value={formatNumber(diagnosticsQuery.data.eventsLast24h)} />
             </div>

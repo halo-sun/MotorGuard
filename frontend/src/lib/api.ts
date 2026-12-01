@@ -43,6 +43,56 @@ export class ApiError extends Error {
 }
 
 // ============================================================================
+// Connectivity helpers
+//
+// The ESP32 writes telemetry straight to Supabase, so `devices.status` and
+// `devices.last_seen` are never updated. Online/offline is therefore derived
+// from the newest stored reading for a device.
+// ============================================================================
+
+const DEFAULT_OFFLINE_TIMEOUT_SECONDS = 60;
+
+async function getOfflineTimeoutSeconds(): Promise<number> {
+  const { data } = await supabase
+    .from('system_settings')
+    .select('setting_value')
+    .eq('setting_key', 'offlineTimeoutSeconds')
+    .maybeSingle();
+
+  const value = Number((data as { setting_value?: unknown } | null)?.setting_value);
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_OFFLINE_TIMEOUT_SECONDS;
+}
+
+/** Newest reading timestamp per device id, from vibration_readings. */
+async function newestTelemetryTimestamps(deviceIds: string[]): Promise<Map<string, string>> {
+  const newest = new Map<string, string>();
+
+  await Promise.all(
+    deviceIds.filter(Boolean).map(async (id) => {
+      const { data } = await supabase
+        .from('vibration_readings')
+        .select('timestamp')
+        .eq('device_id', id)
+        .order('timestamp', { ascending: false })
+        .limit(1);
+      const timestamp = data?.[0]?.timestamp;
+      if (timestamp) newest.set(id, timestamp);
+    }),
+  );
+
+  return newest;
+}
+
+function statusFromTelemetry(
+  timestamp: string | undefined,
+  offlineTimeoutSeconds: number,
+): 'ONLINE' | 'OFFLINE' {
+  if (!timestamp) return 'OFFLINE';
+  const ageSeconds = (Date.now() - new Date(timestamp).getTime()) / 1000;
+  return ageSeconds <= offlineTimeoutSeconds ? 'ONLINE' : 'OFFLINE';
+}
+
+// ============================================================================
 // Single `api` object exported for the frontend.
 // Each method uses the Supabase SDK. Import pattern: import { api } from '../lib/api'
 // ============================================================================
@@ -140,27 +190,12 @@ export const api = {
     // 5b. Connectivity is derived from telemetry, not from devices.status:
     //     the ESP32 writes readings straight to Supabase and never touches the
     //     devices row, so status/last_seen there stay stale forever.
-    const newestTelemetryByDevice = new Map<string, string>();
-    await Promise.all(
-      devices.map(async (d: any) => {
-        if (!d?.id) return;
-        const { data } = await supabase
-          .from('vibration_readings')
-          .select('timestamp')
-          .eq('device_id', d.id)
-          .order('timestamp', { ascending: false })
-          .limit(1);
-        const ts = data?.[0]?.timestamp;
-        if (ts) newestTelemetryByDevice.set(d.id, ts);
-      }),
+    const newestTelemetryByDevice = await newestTelemetryTimestamps(
+      devices.map((d: any) => d.id).filter(Boolean),
     );
 
-    const isDeviceOnline = (deviceId: string): boolean => {
-      const newest = newestTelemetryByDevice.get(deviceId);
-      if (!newest) return false;
-      const ageSeconds = (Date.now() - new Date(newest).getTime()) / 1000;
-      return ageSeconds <= offlineTimeoutSeconds;
-    };
+    const isDeviceOnline = (deviceId: string): boolean =>
+      statusFromTelemetry(newestTelemetryByDevice.get(deviceId), offlineTimeoutSeconds) === 'ONLINE';
 
     // 6. Latest reading for the selected device (one row, newest first)
     const latestReadingObj = simDevice.id
@@ -434,13 +469,19 @@ export const api = {
   devices: async (): Promise<{ items: Device[]; total: number }> => {
     const { data, error, count } = await supabase.from('devices').select('*', { count: 'exact' });
     if (error) throw new ApiError(500, 'DEVICES_ERROR', error.message || 'Failed to load devices.');
+
+    const rows = data ?? [];
+    const offlineTimeoutSeconds = await getOfflineTimeoutSeconds();
+    const newestTelemetryByDevice = await newestTelemetryTimestamps(rows.map((d: any) => d.id));
+
     const mapDevice = (d: any): Device => ({
       id: d.id,
       deviceName: d.device_name || '—',
       deviceIdentifier: d.device_identifier || '—',
-      status: d.status || 'OFFLINE',
+      // Connectivity comes from telemetry, not from the devices row.
+      status: statusFromTelemetry(newestTelemetryByDevice.get(d.id), offlineTimeoutSeconds),
       firmwareVersion: d.firmware_version || '—',
-      lastSeen: d.last_seen || '',
+      lastSeen: newestTelemetryByDevice.get(d.id) || '',
       wifiRssi: d.wifi_rssi ?? null,
       motorName: d.motor_name || 'Main Test Motor',
       source: d.source as 'HARDWARE' | 'SIMULATED',
@@ -449,7 +490,7 @@ export const api = {
       createdAt: d.created_at || '',
       updatedAt: d.updated_at || '',
     });
-    return { items: (data ?? []).map(mapDevice), total: count ?? 0 };
+    return { items: rows.map(mapDevice), total: count ?? 0 };
   },
 
   device: async (id: string): Promise<{ device: Device; lastReading: Reading | null; activeEvents: EventRecord[] }> => {
@@ -642,19 +683,98 @@ export const api = {
   },
 
   diagnostics: async (id: string): Promise<Diagnostics> => {
-    const { data, error } = (await supabase.from('devices').select('*').eq('id', id).single()) as { data: any; error: any };
+    const { data: deviceRow, error } = (await supabase.from('devices').select('*').eq('id', id).maybeSingle()) as {
+      data: any;
+      error: any;
+    };
     if (error) throw new ApiError(500, 'DEVICES_ERROR', error.message || 'Failed to load diagnostics.');
-    if (!data) throw new ApiError(500, 'DEVICES_ERROR', 'Device diagnostics returned no data.');
+    if (!deviceRow) throw new ApiError(404, 'NOT_FOUND', 'Device not found.');
+
+    const offlineTimeoutSeconds = await getOfflineTimeoutSeconds();
+    const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+    const [latestRes, readings24hRes, events24hRes, activeEventsRes] = await Promise.all([
+      supabase
+        .from('vibration_readings')
+        .select('*')
+        .eq('device_id', id)
+        .order('timestamp', { ascending: false })
+        .limit(1),
+      supabase
+        .from('vibration_readings')
+        .select('*', { count: 'exact', head: true })
+        .eq('device_id', id)
+        .gte('timestamp', since24h),
+      supabase
+        .from('motor_events')
+        .select('*', { count: 'exact', head: true })
+        .eq('device_id', id)
+        .gte('started_at', since24h),
+      supabase
+        .from('motor_events')
+        .select('*', { count: 'exact', head: true })
+        .eq('device_id', id)
+        .eq('status', 'ACTIVE'),
+    ]);
+
+    const latest = latestRes.data?.[0] ?? null;
+    const lastSeen = latest?.timestamp ?? null;
+    const lastSeenAgeSeconds = lastSeen
+      ? Math.max(0, Math.round((Date.now() - new Date(lastSeen).getTime()) / 1000))
+      : null;
+    const connected = statusFromTelemetry(lastSeen ?? undefined, offlineTimeoutSeconds) === 'ONLINE';
+
+    const vibrationValue = Number(latest?.vibration_value ?? 0);
+    const condition = (() => {
+      const raw = latest?.condition;
+      if (raw === 'NORMAL' || raw === 'WARNING' || raw === 'CRITICAL') return raw;
+      return 'UNKNOWN';
+    })();
+
+    const activeEvents = activeEventsRes.count ?? 0;
+    const readingsLast24h = readings24hRes.count ?? 0;
+    const eventsLast24h = events24hRes.count ?? 0;
+
     return {
-      id: data.id,
-      deviceIdentifier: data.device_identifier || '',
-      currentVibration: data.current_vibration ?? 0,
-      peakVibration: data.peak_vibration ?? 0,
-      avgVibration: data.avg_vibration ?? 0,
-      status: (data.status || 'OFFLINE') as 'ONLINE' | 'OFFLINE' | 'WARNING' | 'CRITICAL',
-      lastReading: data.last_seen || '',
-      uptime: Math.floor(Date.now() / 1000) - (data.created_at ? new Date(data.created_at).getTime() / 1000 : 0),
-    } as Diagnostics;
+      id: String(deviceRow.id),
+      deviceIdentifier: deviceRow.device_identifier || '',
+      connected,
+      lastSeenAgeSeconds,
+      offlineTimeoutSeconds,
+      readingsLast24h,
+      eventsLast24h,
+      activeEvents,
+      lastReading: latest
+        ? { rawAdc: latest.raw_adc ?? null, vibrationValue, condition, timestamp: latest.timestamp }
+        : null,
+      checks: [
+        {
+          name: 'Telemetry freshness',
+          status: connected ? 'ok' : 'error',
+          detail:
+            lastSeenAgeSeconds === null
+              ? 'No readings stored for this device yet'
+              : `Newest reading ${lastSeenAgeSeconds}s ago · offline timeout ${offlineTimeoutSeconds}s`,
+        },
+        {
+          name: 'Last reading condition',
+          status: !latest ? 'warn' : condition === 'CRITICAL' ? 'warn' : 'ok',
+          detail: latest
+            ? `${condition} at ${vibrationValue.toFixed(1)} relative units`
+            : 'Waiting for the first reading',
+        },
+        {
+          name: 'Stored device status',
+          status: 'ok',
+          detail: `Ignored — connectivity is derived from readings, not the devices.status column`,
+        },
+        {
+          name: 'Unresolved events',
+          status: activeEvents > 0 ? 'warn' : 'ok',
+          detail: `${activeEvents} active event${activeEvents === 1 ? '' : 's'}`,
+        },
+      ],
+    };
   },
 
   deleteDevice: async (id: string): Promise<void> => {
