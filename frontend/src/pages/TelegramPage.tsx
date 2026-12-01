@@ -78,8 +78,9 @@ export function TelegramPage() {
       {!status?.configured ? (
         <div className="rounded border border-line bg-panelAlt px-3 py-2 text-2xs leading-relaxed text-muted">
           Telegram is not configured. Set <span className="font-mono text-ink">TELEGRAM_BOT_TOKEN</span> and{' '}
-          <span className="font-mono text-ink">TELEGRAM_CHAT_ID</span> in the backend environment, then enable alerts in
-          System Settings. Tokens are never returned to the browser.
+          <span className="font-mono text-ink">TELEGRAM_CHAT_ID</span> in Vercel → Project → Settings →
+          Environment Variables, redeploy, then enable alerts in System Settings. The token stays on the server and is
+          never returned to the browser.
         </div>
       ) : null}
 

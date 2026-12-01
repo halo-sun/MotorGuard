@@ -93,6 +93,97 @@ function statusFromTelemetry(
 }
 
 // ============================================================================
+// Telegram bot
+//
+// The bot token must never reach the browser, so every Bot API call goes
+// through the Vercel function in api/telegram.ts. That function verifies the
+// Supabase access token and requires the ADMIN role.
+// ============================================================================
+
+const TELEGRAM_ENDPOINT = '/api/telegram';
+
+interface TelegramBotStatus {
+  configured: boolean;
+  chatIdMasked: string;
+}
+
+async function callTelegram<T = Record<string, unknown>>(payload: Record<string, unknown>): Promise<T> {
+  const { data } = await supabase.auth.getSession();
+  const accessToken = data.session?.access_token;
+
+  let response: Response;
+  try {
+    response = await fetch(TELEGRAM_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new ApiError(
+      0,
+      'TELEGRAM_UNREACHABLE',
+      'Telegram endpoint unreachable. It is a Vercel function: use the deployed site or `vercel dev`.',
+    );
+  }
+
+  const contentType = response.headers.get('content-type') ?? '';
+  if (!contentType.includes('application/json')) {
+    throw new ApiError(
+      502,
+      'TELEGRAM_UNAVAILABLE',
+      'Telegram endpoint is not available on this host. Use the deployed site or `vercel dev`.',
+    );
+  }
+
+  const body: any = await response.json().catch(() => ({}));
+  if (!response.ok || body?.ok === false) {
+    throw new ApiError(
+      response.status || 500,
+      'TELEGRAM_ERROR',
+      body?.error || `Telegram request failed (${response.status}).`,
+    );
+  }
+  return body as T;
+}
+
+let telegramBotCache: { at: number; value: TelegramBotStatus } | null = null;
+
+async function telegramBotStatus(force = false): Promise<TelegramBotStatus> {
+  if (!force && telegramBotCache && Date.now() - telegramBotCache.at < 30000) {
+    return telegramBotCache.value;
+  }
+
+  try {
+    const value = await callTelegram<TelegramBotStatus>({ action: 'status' });
+    telegramBotCache = { at: Date.now(), value };
+    return value;
+  } catch {
+    return { configured: false, chatIdMasked: '—' };
+  }
+}
+
+function mapTelegramLog(raw: any): TelegramLog {
+  return {
+    id: raw.id,
+    deviceId: raw.device_id,
+    deviceIdentifier: raw.devices?.device_identifier || raw.device_identifier || '',
+    eventId: raw.event_id,
+    notificationType: raw.notification_type,
+    message: raw.message,
+    recipient: raw.recipient,
+    deliveryStatus: raw.delivery_status,
+    errorMessage: raw.error_message,
+    attempts: raw.attempts,
+    sentAt: raw.sent_at,
+    createdAt: raw.created_at,
+    source: raw.source as TelegramLog['source'],
+  };
+}
+
+// ============================================================================
 // Single `api` object exported for the frontend.
 // Each method uses the Supabase SDK. Import pattern: import { api } from '../lib/api'
 // ============================================================================
@@ -1007,7 +1098,10 @@ export const api = {
       return acc;
     }, {} as Record<string, string>) || {};
 
-    // Count last 7 days from telegram_logs
+    // Bot credentials live on the server; this only reports whether they exist.
+    const bot = await telegramBotStatus();
+
+    // Last 7 days of notification logs, for the per-type and delivery cards.
     const { data: sevenDayData, error: sevenDayError } = await supabase
       .from('telegram_logs')
       .select('notification_type, delivery_status')
@@ -1015,38 +1109,40 @@ export const api = {
 
     if (sevenDayError) throw new ApiError(500, 'TELEGRAM_ERROR', sevenDayError.message || 'Failed to load telegram history.');
 
-    const counts7Days = sevenDayData?.reduce((acc: any, curr: any) => {
-      const key = curr.notificationType as keyof typeof acc;
-      if (!acc[key]) acc[key] = 0;
-      acc[key]++;
-      return acc;
-    }, {} as any) || {};
+    const counts7Days: Record<string, number> = {};
+    const deliveryCounts: Record<string, number> = {};
+    for (const row of sevenDayData ?? []) {
+      counts7Days[row.notification_type] = (counts7Days[row.notification_type] ?? 0) + 1;
+      deliveryCounts[row.delivery_status] = (deliveryCounts[row.delivery_status] ?? 0) + 1;
+    }
 
-    const { data: lastLog, error: logError } = await supabase
+    const { data: lastLog } = (await supabase
       .from('telegram_logs')
       .select('*')
-      .order('sent_at', { ascending: false })
+      .order('created_at', { ascending: false })
       .limit(1)
-      .single();
+      .maybeSingle()) as { data: any };
+
+    const lastFailed = lastLog?.delivery_status === 'FAILED';
 
     return {
       enabled: obj.telegramEnabled === 'true',
-      configured: obj.telegramEnabled === 'true',
-      chatIdMasked: obj.telegram_chat_id ? '***' + String(obj.telegram_chat_id).slice(-4) : '—',
+      configured: bot.configured,
+      chatIdMasked: bot.chatIdMasked,
       cooldownSeconds: Number(obj.telegramCooldownSeconds ?? 300),
       notify: {
         recovery: obj.telegramNotifyRecovery === 'true',
         offline: obj.telegramNotifyDeviceOffline === 'true',
         simulated: obj.telegramNotifySimulated === 'true',
       },
-      lastSuccessAt: lastLog?.sent_at || null,
-      lastFailureAt: lastLog?.error_message ? new Date().toISOString() : null,
-      lastFailureReason: lastLog?.error_message || null,
+      lastSuccessAt: lastFailed ? null : lastLog?.sent_at ?? null,
+      lastFailureAt: lastFailed ? lastLog?.created_at ?? null : null,
+      lastFailureReason: lastFailed ? lastLog?.error_message ?? null : null,
       counts: {
-        sent: 0,
-        failed: 0,
-        pending: 0,
-        skipped: 0,
+        sent: deliveryCounts.SENT ?? 0,
+        failed: deliveryCounts.FAILED ?? 0,
+        pending: deliveryCounts.PENDING ?? 0,
+        skipped: deliveryCounts.SKIPPED ?? 0,
       },
       last7Days: {
         warning: counts7Days['WARNING'] ?? 0,
@@ -1102,41 +1198,90 @@ export const api = {
   },
 
   telegramTest: async (): Promise<{ ok: boolean; log: TelegramLog }> => {
-    const { data, error } = (await supabase.from('telegram_logs').insert({
-      notification_type: 'TEST',
-      message: 'Test notification from MotorGuard',
-      source: 'SIMULATED',
-      delivery_status: 'PENDING',
-    })) as { data: any; error: any };
+    const bot = await telegramBotStatus(true);
 
+    const { data: deviceRows } = await supabase
+      .from('devices')
+      .select('id, device_identifier')
+      .order('created_at', { ascending: true })
+      .limit(1);
+    const device = deviceRows?.[0];
+
+    const text = [
+      'MotorGuard test notification',
+      `Sent ${new Date().toISOString()}`,
+      `Device ${device?.device_identifier ?? 'not registered'}`,
+      'If you can read this, the bot token and chat id are wired up.',
+    ].join('\n');
+
+    let deliveryError: string | null = null;
+    let ok = false;
+    try {
+      await callTelegram({ action: 'send', text });
+      ok = true;
+    } catch (err) {
+      deliveryError = err instanceof Error ? err.message : 'Delivery failed.';
+    }
+
+    const { data, error } = (await supabase.from('telegram_logs').insert({
+      device_id: device?.id ?? null,
+      device_identifier: device?.device_identifier ?? 'SYSTEM',
+      notification_type: 'TEST',
+      message: text,
+      recipient: bot.chatIdMasked || 'not configured',
+      delivery_status: ok ? 'SENT' : 'FAILED',
+      error_message: deliveryError,
+      attempts: 1,
+      sent_at: ok ? new Date().toISOString() : null,
+      source: 'HARDWARE',
+    }).select('*').single()) as { data: any; error: any };
 
     if (error) throw new ApiError(500, 'TELEGRAM_TEST_ERROR', error.message || 'Test failed.');
 
-    return { ok: true, log: data as unknown as TelegramLog };
+    return { ok, log: mapTelegramLog(data) };
   },
 
   telegramVerify: async (): Promise<{ ok: boolean; botName?: string; botUsername?: string; error?: string }> => {
-    return { ok: true, botName: 'MotorGuard', botUsername: 'MotorGuardBot' };
+    try {
+      const res = await callTelegram<{ ok: boolean; botName?: string; botUsername?: string }>({ action: 'verify' });
+      telegramBotCache = null;
+      return { ok: true, botName: res.botName, botUsername: res.botUsername };
+    } catch (err) {
+      telegramBotCache = null;
+      return { ok: false, error: err instanceof Error ? err.message : 'Verification failed.' };
+    }
   },
 
   telegramRetry: async (id: number): Promise<{ log: TelegramLog }> => {
-    const { data, error } = await supabase.from('telegram_logs').select('*').eq('id', id).single();
+    const { data, error } = (await supabase.from('telegram_logs').select('*').eq('id', id).maybeSingle()) as {
+      data: any;
+      error: any;
+    };
     if (error || !data) throw new ApiError(404, 'NOT_FOUND', 'Telegram log not found.');
 
     if (data.delivery_status !== 'FAILED') {
-      return { log: data as unknown as TelegramLog };
+      return { log: mapTelegramLog(data) };
     }
 
-    // Re-dispatch: update status to PENDING
-    const { data: retryData, error: retryError } = await supabase.from('telegram_logs').update({
-      delivery_status: 'PENDING',
-      error_message: null,
-      attempts: data.attempts + 1,
-    }).eq('id', id).single();
+    let deliveryError: string | null = null;
+    let ok = false;
+    try {
+      await callTelegram({ action: 'send', text: data.message });
+      ok = true;
+    } catch (err) {
+      deliveryError = err instanceof Error ? err.message : 'Delivery failed.';
+    }
 
-    if (retryError) throw new ApiError(500, 'TELEMETRY_ERROR', retryError.message || 'Retry failed.');
+    const { data: retryData, error: retryError } = (await supabase.from('telegram_logs').update({
+      delivery_status: ok ? 'SENT' : 'FAILED',
+      error_message: deliveryError,
+      attempts: (data.attempts ?? 0) + 1,
+      sent_at: ok ? new Date().toISOString() : null,
+    }).eq('id', id).select('*').single()) as { data: any; error: any };
 
-    return { log: retryData as unknown as TelegramLog };
+    if (retryError) throw new ApiError(500, 'TELEGRAM_ERROR', retryError.message || 'Retry failed.');
+
+    return { log: mapTelegramLog(retryData) };
   },
 
   // ========================================================================
