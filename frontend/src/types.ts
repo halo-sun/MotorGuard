@@ -1,5 +1,6 @@
 export type Condition = 'NORMAL' | 'WARNING' | 'CRITICAL' | 'UNKNOWN';
 export type Source = 'HARDWARE' | 'SIMULATED';
+export type DataMode = 'REALTIME' | 'SIMULATION';
 
 export interface User {
   id: string;
@@ -38,6 +39,13 @@ export interface Reading {
   condition: Condition;
   source: Source;
   timestamp: string;
+  edges?: number | null;
+  baseline?: number | null;
+  deviation?: number | null;
+  criticalEvents?: number | null;
+  calibrationComplete?: boolean | null;
+  motorSignal?: boolean | null;
+  sequence?: number | null;
 }
 
 export interface EventRecord {
@@ -106,6 +114,7 @@ export interface DashboardSummary {
   offlineTimeoutSeconds: number;
   dataFreshnessSeconds: number;
   source: Source;
+  dataMode: DataMode;
 }
 
 export interface Settings {
@@ -122,6 +131,7 @@ export interface Settings {
   telegramNotifySimulated: boolean;
   retentionDays: number;
   simulationEnabled: boolean;
+  dataMode: DataMode;
 }
 
 export interface SimulationStatus {
@@ -136,6 +146,7 @@ export interface SimulationStatus {
   intervalMs: number;
   lastTickAt: string | null;
   availableModes: string[];
+  dataMode?: string;
 }
 
 export interface TelegramStatus {

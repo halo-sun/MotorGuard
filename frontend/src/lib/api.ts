@@ -1,5 +1,6 @@
 import type {
   DashboardSummary,
+  DataMode,
   Device,
   Diagnostics,
   EventRecord,
@@ -10,6 +11,7 @@ import type {
   RawEvent,
   Settings,
   SimulationStatus,
+  Source,
   Stats,
   TelegramLog,
   TelegramStatus,
@@ -107,9 +109,11 @@ export const api = {
       return acc;
     }, {} as Record<string, string>) || {};
 
-    // 3. Find the simulated device or first device
+    // 3. Select the device that matches the active data mode
+    const dataMode: DataMode = settingsObj.dataMode === 'SIMULATION' ? 'SIMULATION' : 'REALTIME';
+    const preferredSource: Source = dataMode === 'SIMULATION' ? 'SIMULATED' : 'HARDWARE';
     const devices = deviceData ?? [];
-    const simDevice = devices.find((d: any) => d.source === 'SIMULATED') || devices[0] || {
+    const simDevice = devices.find((d: any) => d.source === preferredSource) || devices[0] || {
       id: '',
       device_name: '',
       device_identifier: '',
@@ -139,6 +143,7 @@ export const api = {
           .from('vibration_readings')
           .select('*')
           .eq('device_id', simDevice.id)
+          .eq('source', simDevice.source)
           .order('timestamp', { ascending: false })
           .limit(1)).data?.[0] ?? null)
       : null;
@@ -275,7 +280,59 @@ export const api = {
         ? Math.max(0, Math.round((Date.now() - new Date(latestReadingObj.timestamp).getTime()) / 1000))
         : Infinity,
       source: simDevice.source as 'HARDWARE' | 'SIMULATED',
+      dataMode,
     };
+  },
+
+  // ========================================================================
+  // Readings — stored telemetry samples for charts
+  // ========================================================================
+
+  readings: async (params: {
+    from?: string;
+    to?: string;
+    limit?: number;
+    source?: Source;
+    deviceId?: string;
+  }): Promise<Reading[]> => {
+    let query = supabase.from('vibration_readings').select('*');
+
+    if (params.deviceId) query = query.eq('device_id', params.deviceId);
+    if (params.source) query = query.eq('source', params.source);
+    if (params.from) query = query.gte('timestamp', params.from);
+    if (params.to) query = query.lte('timestamp', params.to);
+
+    const { data, error } = (await query
+      .order('timestamp', { ascending: false })
+      .limit(params.limit ?? 200)) as { data: any[] | null; error: any };
+
+    if (error) throw new ApiError(500, 'READINGS_ERROR', error.message || 'Failed to load readings.');
+
+    const mapReading = (raw: any): Reading => ({
+      id: Number(raw.id),
+      deviceId: raw.device_id ?? '',
+      deviceIdentifier: raw.device_identifier ?? '',
+      rawAdc: raw.raw_adc ?? null,
+      vibrationValue: Number(raw.vibration_value ?? 0),
+      warningThreshold: Number(raw.warning_threshold ?? 0),
+      faultThreshold: Number(raw.fault_threshold ?? 0),
+      warningState: Boolean(raw.warning_state),
+      faultState: Boolean(raw.fault_state),
+      motorStatus: raw.motor_status ?? 'UNKNOWN',
+      condition: raw.condition ?? 'UNKNOWN',
+      source: raw.source ?? 'HARDWARE',
+      timestamp: raw.timestamp ?? new Date().toISOString(),
+      edges: raw.edges ?? null,
+      baseline: raw.baseline === null || raw.baseline === undefined ? null : Number(raw.baseline),
+      deviation: raw.deviation === null || raw.deviation === undefined ? null : Number(raw.deviation),
+      criticalEvents: raw.critical_events ?? null,
+      calibrationComplete: raw.calibration_complete ?? null,
+      motorSignal: raw.motor_signal ?? null,
+      sequence: raw.sequence ?? null,
+    });
+
+    // Newest-first for the LIMIT window, then chronological for charting.
+    return (data ?? []).map(mapReading).reverse();
   },
 
   // ========================================================================
@@ -677,6 +734,7 @@ export const api = {
       telegramNotifySimulated: obj.telegramNotifySimulated === 'true',
       retentionDays: Number(obj.retentionDays ?? 30),
       simulationEnabled: obj.simulationEnabled === 'true',
+      dataMode: obj.dataMode === 'SIMULATION' ? 'SIMULATION' : 'REALTIME',
     };
 
     return {
@@ -702,6 +760,7 @@ export const api = {
     if (patch.telegramNotifySimulated !== undefined) updates.push({ setting_key: 'telegramNotifySimulated', setting_value: String(patch.telegramNotifySimulated) });
     if (patch.retentionDays !== undefined) updates.push({ setting_key: 'retentionDays', setting_value: String(patch.retentionDays) });
     if (patch.simulationEnabled !== undefined) updates.push({ setting_key: 'simulationEnabled', setting_value: String(patch.simulationEnabled) });
+    if (patch.dataMode !== undefined) updates.push({ setting_key: 'dataMode', setting_value: String(patch.dataMode) });
 
     if (updates.length === 0) return Promise.resolve({ settings: {} as Settings });
 
@@ -927,7 +986,7 @@ export const api = {
     const { data, error } = await supabase
       .from('system_settings')
       .select('setting_key, setting_value')
-      .in('setting_key', ['simulationEnabled', 'simulationMode', 'simulationScenario', 'simulationDisconnected', 'simulationIntervalMs']);
+      .in('setting_key', ['simulationEnabled', 'simulationMode', 'simulationScenario', 'simulationDisconnected', 'simulationIntervalMs', 'dataMode']);
 
     if (error) throw new ApiError(500, 'SIMULATION_ERROR', error.message || 'Failed to load simulation status.');
 
@@ -967,6 +1026,7 @@ export const api = {
       intervalMs: Number(obj.simulationIntervalMs ?? 2000),
       lastTickAt: lastReadingRes.data?.[0]?.timestamp ?? null,
       availableModes,
+      dataMode: obj.dataMode === 'SIMULATION' ? 'SIMULATION' : 'REALTIME',
     };
   },
 

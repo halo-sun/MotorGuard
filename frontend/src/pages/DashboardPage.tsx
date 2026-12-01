@@ -1,4 +1,3 @@
-import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Activity, AlertOctagon, AlertTriangle, Bell, Cpu, Database, Gauge, Radio, Signal } from 'lucide-react';
 import { api } from '../lib/api';
@@ -12,18 +11,26 @@ import { cn, conditionClasses, conditionDot, conditionTone, formatDateTime, form
 
 
 export function DashboardPage() {
-  useRealtimeRefresh([['dashboard'], ['history'], ['events'], ['simulation']]);
+  useRealtimeRefresh([['dashboard'], ['readings'], ['history'], ['events'], ['simulation']]);
 
   const summaryQuery = useQuery({ queryKey: ['dashboard'], queryFn: api.dashboard, refetchInterval: 5000 });
-  const historyQuery = useQuery({
-    queryKey: ['history', 'dashboard'],
-    queryFn: () => api.history({ from: new Date(Date.now() - 15 * 60 * 1000).toISOString(), limit: 200 }),
+  const summary = summaryQuery.data;
+
+  const readingsQuery = useQuery({
+    queryKey: ['readings', 'dashboard', summary?.device.id, summary?.source],
+    queryFn: () =>
+      api.readings({
+        from: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+        limit: 200,
+        deviceId: summary?.device.id,
+        source: summary?.source,
+      }),
+    enabled: Boolean(summary?.device.id),
     refetchInterval: 5000,
   });
 
-  const summary = summaryQuery.data;
   const thresholds = summary?.thresholds ?? { warning: 1800, fault: 2800, recovery: 1700 };
-  const readings = useMemo(() => historyQuery.data?.items ?? [], [historyQuery.data]);
+  const readings = readingsQuery.data ?? [];
 
   if (summaryQuery.isLoading) {
     return (
@@ -46,7 +53,6 @@ export function DashboardPage() {
   const tone = conditionTone(condition);
   const latest = summary.latestReading;
   const stale = summary.dataFreshnessSeconds > summary.offlineTimeoutSeconds;
-  const isSimulated = summary.source === 'SIMULATED';
 
   return (
     <div className="space-y-4">
@@ -55,23 +61,29 @@ export function DashboardPage() {
         description="Live motor condition, vibration intensity and alerting state."
         actions={
           <div className="flex items-center gap-2">
-            {isSimulated ? (
+            {summary.source === 'SIMULATED' ? (
               <span className="inline-flex items-center gap-1.5 rounded border border-accent/50 bg-accent/10 px-2 py-1 text-2xs font-semibold uppercase tracking-wide text-accent">
                 <Radio size={12} /> Simulation data
               </span>
             ) : (
-              <SourceBadge source={summary.source} />
+              <span className="inline-flex items-center gap-1.5 rounded border border-normal/50 bg-normal/10 px-2 py-1 text-2xs font-semibold uppercase tracking-wide text-normal">
+                <Radio size={12} /> Real-time data
+              </span>
             )}
             <span className="text-2xs text-muted">updated {relativeTime(summary.generatedAt)}</span>
           </div>
         }
       />
 
-      {isSimulated ? (
+      {summary.source === 'SIMULATED' ? (
         <div className="rounded border border-accent/40 bg-accent/5 px-3 py-2 text-2xs text-accent">
-          The dashboard is currently focused on the simulated bench device. Simulated readings never replace hardware telemetry — both are stored with an explicit source label.
+          Simulation mode — every reading, chart and event on this page comes from the simulated bench, never from the ESP32. Switch to real-time data in System settings.
         </div>
-      ) : null}
+      ) : (
+        <div className="rounded border border-normal/40 bg-normal/5 px-3 py-2 text-2xs text-normal">
+          Real-time mode — this page shows telemetry reported by the physical ESP32 only.
+        </div>
+      )}
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard
@@ -113,7 +125,7 @@ export function DashboardPage() {
                 <span className="inline-flex items-center gap-1"><span className="h-0.5 w-4 bg-accent" /> vibration</span>
                 <span className="inline-flex items-center gap-1"><span className="h-0.5 w-4 bg-warning" /> warning</span>
                 <span className="inline-flex items-center gap-1"><span className="h-0.5 w-4 bg-critical" /> fault</span>
-                {historyQuery.isFetching ? <Spinner className="h-3 w-3" /> : null}
+                {readingsQuery.isFetching ? <Spinner className="h-3 w-3" /> : null}
               </div>
             }
           />
@@ -155,7 +167,7 @@ export function DashboardPage() {
         </Panel>
       </div>
 
-      <SimulationPanel />
+      {summary.dataMode === 'SIMULATION' ? <SimulationPanel /> : null}
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard label="Total readings" value={formatNumber(summary.counters.readings)} hint="persisted samples" icon={<Database size={15} />} />

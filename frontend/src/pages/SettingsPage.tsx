@@ -88,6 +88,37 @@ export function SettingsPage() {
         </div>
       ) : null}
 
+      <Panel>
+        <PanelHeader
+          title="Data source mode"
+          subtitle="Choose whether the dashboard shows live ESP32 telemetry or the simulated bench."
+        />
+        <div className="flex flex-wrap gap-1.5 px-4 pt-4">
+          {(['REALTIME', 'SIMULATION'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              disabled={!isAdmin}
+              onClick={() => { setDraft({ ...draft, dataMode: mode }); setSaved(false); }}
+              className={cn(
+                'rounded border px-3 py-2 text-xs transition-colors disabled:opacity-50',
+                draft.dataMode === mode
+                  ? 'border-accent/60 bg-accent/15 text-accent'
+                  : 'border-line bg-panelAlt text-muted hover:text-ink',
+              )}
+            >
+              {mode === 'REALTIME' ? 'Real-time data (ESP32)' : 'Simulation data'}
+            </button>
+          ))}
+        </div>
+        <div className="mx-4 mb-4 mt-3 rounded border border-line bg-panelAlt px-3 py-2 text-2xs leading-relaxed text-muted">
+          {draft.dataMode === 'SIMULATION'
+            ? 'The dashboard, charts and events show the simulated bench, and every page is labelled as simulated so it cannot be mistaken for hardware data.'
+            : 'The dashboard shows only telemetry reported by the physical ESP32. The simulation bench is hidden.'}
+          {' Save settings to apply the switch.'}
+        </div>
+      </Panel>
+
       <div className="grid gap-3 lg:grid-cols-2">
         <Panel>
           <PanelHeader title="Vibration thresholds" subtitle="These are backend alert thresholds in relative units." />
@@ -167,8 +198,8 @@ export function SettingsPage() {
             ))}
           </div>
           <div className="mx-4 mb-4 rounded border border-line bg-panelAlt px-3 py-2 text-2xs leading-relaxed text-muted">
-            Settings saved here are persisted in the SQLite database. Devices must still be flashed with the matching
-            GPIO map and comparator thresholds.
+            Settings saved here are persisted in Supabase. Devices must still be flashed with the matching GPIO map and
+            comparator thresholds.
           </div>
         </Panel>
       </div>

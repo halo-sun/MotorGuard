@@ -58,6 +58,8 @@ export function useSimulationEngine(): void {
 
       const status = await api.simulationStatus();
       if (!status.enabled || status.disconnected) return;
+      // In real-time mode the bench must stay silent so hardware data is never mixed in.
+      if (status.dataMode && status.dataMode !== 'SIMULATION') return;
 
       if (Date.now() - settingsAtRef.current > SETTINGS_TTL_MS) {
         try {
