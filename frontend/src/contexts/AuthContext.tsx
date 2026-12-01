@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { supabase } from '../lib/supabase';
+import { supabase, setRememberMe } from '../lib/supabase';
 import type { User } from '../types';
 
 type Role = 'ADMIN' | 'OPERATOR';
@@ -14,11 +14,25 @@ function roleFrom(account: {
   return raw === 'ADMIN' ? 'ADMIN' : 'OPERATOR';
 }
 
+function toUser(account: {
+  id: string;
+  email?: string | null;
+  app_metadata?: Record<string, unknown>;
+  user_metadata?: Record<string, unknown>;
+}): User {
+  return {
+    id: account.id,
+    username: account.email ?? account.id,
+    role: roleFrom(account),
+    createdAt: new Date().toISOString(),
+  };
+}
+
 interface AuthContextValue {
   user: User | null;
   token: string | null;
   loading: boolean;
-  login: (username: string, password: string) => Promise<void>;
+  login: (username: string, password: string, remember?: boolean) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -30,34 +44,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    // Try to get the current session from Supabase
-    // In a real app, Supabase manages the session via cookies/ localStorage
-    // Here we check localStorage for a persisted token
-    const existingToken = localStorage.getItem('motorguard.token');
-
-    if (!existingToken) {
-      setLoading(false);
-      return;
-    }
-
-    // Set the token for use throughout the app
-    setToken(existingToken);
-
-    // Try to get user info
-    supabase.auth.getUser().then(({ data: { user } }) => {
-      if (user) {
-        setUser({
-          id: user.id,
-          username: user.email ?? user.id,
-          role: roleFrom(user),
-          createdAt: new Date().toISOString(),
-        });
-      }
+    // Supabase stores the session itself (see the auth storage adapter in
+    // lib/supabase) and emits INITIAL_SESSION on subscribe, so this restores a
+    // remembered sign-in after a reload and also handles refreshes and sign-out.
+    const { data: subscription } = supabase.auth.onAuthStateChange((_event, session) => {
+      setToken(session?.access_token ?? null);
+      setUser(session?.user ? toUser(session.user) : null);
       setLoading(false);
     });
+
+    return () => subscription.subscription.unsubscribe();
   }, []);
 
-  const login = useCallback(async (username: string, password: string) => {
+  const login = useCallback(async (username: string, password: string, remember = true) => {
+    // The storage adapter reads this flag, so it must be set before the session is written.
+    setRememberMe(remember);
+
     const { data, error } = await supabase.auth.signInWithPassword({
       email: username,
       password,
@@ -67,14 +69,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       throw new Error(error.message || 'Login failed.');
     }
 
-    if (data?.session?.access_token) {
+    if (data.session) {
       setToken(data.session.access_token);
-      setUser({
-        id: data.user.id,
-        username: data.user.email ?? data.user.id,
-        role: roleFrom(data.user),
-        createdAt: new Date().toISOString(),
-      });
+      setUser(toUser(data.user));
+    }
+
+    // Token left behind by older builds; the session adapter owns auth now.
+    try {
+      localStorage.removeItem('motorguard.token');
+    } catch {
+      // storage unavailable
     }
   }, []);
 
@@ -82,7 +86,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await supabase.auth.signOut();
     setToken(null);
     setUser(null);
-    localStorage.removeItem('motorguard.token');
+    try {
+      localStorage.removeItem('motorguard.token');
+    } catch {
+      // storage unavailable
+    }
   }, []);
 
   const value = useMemo(() => ({ user, token, loading, login, logout }), [user, token, loading, login, logout]);

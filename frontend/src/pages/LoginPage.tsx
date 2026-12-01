@@ -8,6 +8,7 @@ export function LoginPage() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [remember, setRemember] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -16,7 +17,7 @@ export function LoginPage() {
     setError(null);
     setBusy(true);
     try {
-      await login(username.trim(), password);
+      await login(username.trim(), password, remember);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign in failed.');
     } finally {
@@ -132,6 +133,16 @@ export function LoginPage() {
               </p>
             </div>
           </div>
+
+          <label className="mt-6 flex cursor-pointer select-none items-center gap-2.5 text-[11px] font-light text-muted">
+            <input
+              type="checkbox"
+              checked={remember}
+              onChange={(e) => setRemember(e.target.checked)}
+              className="h-3.5 w-3.5 cursor-pointer accent-[rgb(var(--mg-ink))]"
+            />
+            Keep me signed in on this device
+          </label>
 
           {error ? (
             <div className="mt-5 border border-critical/60 bg-critical/10 px-4 py-3 text-xs font-light text-critical" role="alert">

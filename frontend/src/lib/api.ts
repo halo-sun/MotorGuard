@@ -59,7 +59,6 @@ export const api = {
     });
     if (error) throw new ApiError(401, 'AUTH_ERROR', error.message || 'Login failed.');
     if (!data?.session?.access_token) throw new ApiError(401, 'AUTH_ERROR', 'No access token.');
-    localStorage.setItem('motorguard.token', data.session.access_token);
     return { token: data.session.access_token, user: { id: data.user.id, username: data.user.email ?? data.user.id, role: (data.user.app_metadata?.role ?? data.user.user_metadata?.role ?? 'OPERATOR') as 'ADMIN' | 'OPERATOR', createdAt: new Date().toISOString() } as User };
   },
 
