@@ -52,6 +52,21 @@ export class ApiError extends Error {
 
 const DEFAULT_OFFLINE_TIMEOUT_SECONDS = 60;
 
+/**
+ * `system_settings.setting_value` is jsonb: a value saved from the settings page
+ * is the JSON string "true", while a seeded row can be the JSON boolean true
+ * (or a number). Normalize both shapes, otherwise a stored "on" reads as off.
+ */
+const asFlag = (value: unknown): boolean =>
+  value === true || String(value ?? '').replace(/^"|"$/g, '').toLowerCase() === 'true';
+
+const asNumber = (value: unknown, fallback: number): number => {
+  const parsed = Number(String(value ?? '').replace(/^"|"$/g, ''));
+  return Number.isFinite(parsed) ? parsed : fallback;
+};
+
+const asText = (value: unknown): string => String(value ?? '').replace(/^"|"$/g, '');
+
 async function getOfflineTimeoutSeconds(): Promise<number> {
   const { data } = await supabase
     .from('system_settings')
@@ -59,8 +74,8 @@ async function getOfflineTimeoutSeconds(): Promise<number> {
     .eq('setting_key', 'offlineTimeoutSeconds')
     .maybeSingle();
 
-  const value = Number((data as { setting_value?: unknown } | null)?.setting_value);
-  return Number.isFinite(value) && value > 0 ? value : DEFAULT_OFFLINE_TIMEOUT_SECONDS;
+  const value = asNumber((data as { setting_value?: unknown } | null)?.setting_value, 0);
+  return value > 0 ? value : DEFAULT_OFFLINE_TIMEOUT_SECONDS;
 }
 
 /** Newest reading timestamp per device id, from vibration_readings. */
@@ -183,6 +198,22 @@ function mapTelegramLog(raw: any): TelegramLog {
   };
 }
 
+export interface TelegramAlert {
+  eventType: 'WARNING' | 'CRITICAL' | 'RECOVERY' | 'DEVICE_OFFLINE';
+  deviceId?: string | null;
+  deviceIdentifier?: string;
+  vibrationValue?: number | null;
+  thresholdValue?: number | null;
+  lastSeenAgeSeconds?: number | null;
+  source: Source;
+}
+
+export interface TelegramDispatchResult {
+  delivered: boolean;
+  skipped: boolean;
+  reason: string;
+}
+
 // ============================================================================
 // Single `api` object exported for the frontend.
 // Each method uses the Supabase SDK. Import pattern: import { api } from '../lib/api'
@@ -250,8 +281,8 @@ export const api = {
     }, {} as Record<string, string>) || {};
 
     // 3. Select the device that matches the active data mode
-    const offlineTimeoutSeconds = Number(settingsObj.offlineTimeoutSeconds ?? 60);
-    const dataMode: DataMode = settingsObj.dataMode === 'SIMULATION' ? 'SIMULATION' : 'REALTIME';
+    const offlineTimeoutSeconds = asNumber(settingsObj.offlineTimeoutSeconds, 60);
+    const dataMode: DataMode = asText(settingsObj.dataMode) === 'SIMULATION' ? 'SIMULATION' : 'REALTIME';
     const preferredSource: Source = dataMode === 'SIMULATION' ? 'SIMULATED' : 'HARDWARE';
     const devices = deviceData ?? [];
     const simDevice = devices.find((d: any) => d.source === preferredSource) || devices[0] || {
@@ -264,9 +295,9 @@ export const api = {
 
     // 4. Thresholds from settings
     const thresholds = {
-      warning: Number(settingsObj.warningThreshold ?? 1800),
-      fault: Number(settingsObj.faultThreshold ?? 2800),
-      recovery: Number(settingsObj.recoveryThreshold ?? 1700),
+      warning: asNumber(settingsObj.warningThreshold, 1800),
+      fault: asNumber(settingsObj.faultThreshold, 2800),
+      recovery: asNumber(settingsObj.recoveryThreshold, 1700),
     };
 
     // 5. Condition evaluation (hysteresis logic)
@@ -372,8 +403,9 @@ export const api = {
 
     const mappedRecentEvents = (recentEvents ?? []).map(mapEvent);
 
-    // 11. Telegram status
-    const telegramEnabled = settingsObj.telegramEnabled === 'true';
+    // 11. Telegram status — the bot credentials live in the Vercel function
+    const telegramEnabled = asFlag(settingsObj.telegramEnabled);
+    const telegramBot = await telegramBotStatus();
 
     // 12. Readings count
     const { count: readingsCount, error: readError } = await supabase
@@ -420,10 +452,10 @@ export const api = {
       },
       telegram: {
         enabled: telegramEnabled,
-        configured: telegramEnabled,
+        configured: telegramBot.configured,
         lastDelivery: null,
       },
-      simulation: { running: settingsObj.simulationEnabled === 'true', mode: settingsObj.simulationMode || 'NORMAL' },
+      simulation: { running: asFlag(settingsObj.simulationEnabled), mode: asText(settingsObj.simulationMode) || 'NORMAL' },
       recentEvents: mappedRecentEvents,
       recentTelegramLogs: [],
       offlineTimeoutSeconds,
@@ -973,20 +1005,20 @@ export const api = {
     }, {} as Record<string, string>) || {};
 
     const settings: Settings = {
-      warningThreshold: Number(obj.warningThreshold ?? 1800),
-      faultThreshold: Number(obj.faultThreshold ?? 2800),
-      recoveryThreshold: Number(obj.recoveryThreshold ?? 1700),
-      telemetryIntervalMs: Number(obj.telemetryIntervalMs ?? 2000),
-      simulationIntervalMs: Number(obj.simulationIntervalMs ?? 2000),
-      offlineTimeoutSeconds: Number(obj.offlineTimeoutSeconds ?? 60),
-      telegramEnabled: obj.telegramEnabled === 'true',
-      telegramCooldownSeconds: Number(obj.telegramCooldownSeconds ?? 300),
-      telegramNotifyRecovery: obj.telegramNotifyRecovery === 'true',
-      telegramNotifyDeviceOffline: obj.telegramNotifyDeviceOffline === 'true',
-      telegramNotifySimulated: obj.telegramNotifySimulated === 'true',
-      retentionDays: Number(obj.retentionDays ?? 30),
-      simulationEnabled: obj.simulationEnabled === 'true',
-      dataMode: obj.dataMode === 'SIMULATION' ? 'SIMULATION' : 'REALTIME',
+      warningThreshold: asNumber(obj.warningThreshold, 1800),
+      faultThreshold: asNumber(obj.faultThreshold, 2800),
+      recoveryThreshold: asNumber(obj.recoveryThreshold, 1700),
+      telemetryIntervalMs: asNumber(obj.telemetryIntervalMs, 2000),
+      simulationIntervalMs: asNumber(obj.simulationIntervalMs, 2000),
+      offlineTimeoutSeconds: asNumber(obj.offlineTimeoutSeconds, 60),
+      telegramEnabled: asFlag(obj.telegramEnabled),
+      telegramCooldownSeconds: asNumber(obj.telegramCooldownSeconds, 300),
+      telegramNotifyRecovery: asFlag(obj.telegramNotifyRecovery),
+      telegramNotifyDeviceOffline: asFlag(obj.telegramNotifyDeviceOffline),
+      telegramNotifySimulated: asFlag(obj.telegramNotifySimulated),
+      retentionDays: asNumber(obj.retentionDays, 30),
+      simulationEnabled: asFlag(obj.simulationEnabled),
+      dataMode: asText(obj.dataMode) === 'SIMULATION' ? 'SIMULATION' : 'REALTIME',
     };
 
     return {
@@ -1012,11 +1044,22 @@ export const api = {
     if (patch.telegramNotifySimulated !== undefined) updates.push({ setting_key: 'telegramNotifySimulated', setting_value: String(patch.telegramNotifySimulated) });
     if (patch.retentionDays !== undefined) updates.push({ setting_key: 'retentionDays', setting_value: String(patch.retentionDays) });
     if (patch.simulationEnabled !== undefined) updates.push({ setting_key: 'simulationEnabled', setting_value: String(patch.simulationEnabled) });
-    if (patch.dataMode !== undefined) updates.push({ setting_key: 'dataMode', setting_value: String(patch.dataMode) });
+    if (patch.dataMode !== undefined) {
+      updates.push({ setting_key: 'dataMode', setting_value: String(patch.dataMode) });
+      // Switching to simulation data starts the bench, switching back to real-time
+      // stops it, so stored SIMULATED readings always match the active mode.
+      if (patch.simulationEnabled === undefined) {
+        updates.push({ setting_key: 'simulationEnabled', setting_value: String(patch.dataMode === 'SIMULATION') });
+      }
+    }
 
-    if (updates.length === 0) return Promise.resolve({ settings: {} as Settings });
+    if (updates.length === 0) {
+      throw new ApiError(400, 'SETTINGS_ERROR', 'There is nothing to save.');
+    }
 
-    await supabase.from('system_settings').upsert(updates);
+    const { error } = await supabase.from('system_settings').upsert(updates);
+    if (error) throw new ApiError(500, 'SETTINGS_ERROR', error.message || 'Failed to save settings.');
+
     return api.settings();
   },
 
@@ -1042,8 +1085,8 @@ export const api = {
       database: { status: 'ok', error: null },
       socket: { connectedClients: 0 },
       devices: { total: 0, online: 0, offline: 0 },
-      telegram: { enabled: obj.telegramEnabled === 'true', configured: false },
-      simulation: { running: obj.simulationEnabled === 'true' },
+      telegram: { enabled: asFlag(obj.telegramEnabled), configured: false },
+      simulation: { running: asFlag(obj.simulationEnabled) },
     } as HealthResponse;
   },
 
@@ -1060,8 +1103,8 @@ export const api = {
     const services = [
       { name: 'Database', status: 'ok', detail: 'Postgres via Supabase' },
       { name: 'Realtime', status: 'ok', detail: 'Supabase Realtime enabled' },
-      { name: 'Telegram', status: obj.telegramEnabled === 'true' ? 'configured' : 'not configured', detail: 'Bot token ' + (obj.telegramEnabled === 'true' ? 'set' : 'missing') },
-      { name: 'Simulation', status: obj.simulationEnabled === 'true' ? 'running' : 'idle', detail: 'Scenario: ' + (obj.simulationScenario || 'NORMAL') },
+      { name: 'Telegram', status: asFlag(obj.telegramEnabled) ? 'configured' : 'not configured', detail: 'Bot token ' + (asFlag(obj.telegramEnabled) ? 'set' : 'missing') },
+      { name: 'Simulation', status: asFlag(obj.simulationEnabled) ? 'running' : 'idle', detail: 'Scenario: ' + (asText(obj.simulationScenario) || 'NORMAL') },
     ];
 
     return {
@@ -1126,14 +1169,14 @@ export const api = {
     const lastFailed = lastLog?.delivery_status === 'FAILED';
 
     return {
-      enabled: obj.telegramEnabled === 'true',
+      enabled: asFlag(obj.telegramEnabled),
       configured: bot.configured,
       chatIdMasked: bot.chatIdMasked,
-      cooldownSeconds: Number(obj.telegramCooldownSeconds ?? 300),
+      cooldownSeconds: asNumber(obj.telegramCooldownSeconds, 300),
       notify: {
-        recovery: obj.telegramNotifyRecovery === 'true',
-        offline: obj.telegramNotifyDeviceOffline === 'true',
-        simulated: obj.telegramNotifySimulated === 'true',
+        recovery: asFlag(obj.telegramNotifyRecovery),
+        offline: asFlag(obj.telegramNotifyDeviceOffline),
+        simulated: asFlag(obj.telegramNotifySimulated),
       },
       lastSuccessAt: lastFailed ? null : lastLog?.sent_at ?? null,
       lastFailureAt: lastFailed ? lastLog?.created_at ?? null : null,
@@ -1284,6 +1327,36 @@ export const api = {
     return { log: mapTelegramLog(retryData) };
   },
 
+  /**
+   * Hands one state transition to the server, which applies the notification
+   * policy (master switch, per-type toggles, simulated-data switch, cooldown),
+   * sends it and records the outcome in `telegram_logs`. The simulation engine
+   * calls this after every WARNING / CRITICAL / RECOVERY transition.
+   */
+  telegramDispatch: async (alert: TelegramAlert): Promise<TelegramDispatchResult> => {
+    try {
+      const res = await callTelegram<{ delivered?: boolean; skipped?: boolean; reason?: string }>({
+        action: 'dispatch',
+        event: alert,
+      });
+      return { delivered: res.delivered === true, skipped: res.skipped === true, reason: res.reason ?? '' };
+    } catch (err) {
+      return { delivered: false, skipped: false, reason: err instanceof Error ? err.message : 'Dispatch failed.' };
+    }
+  },
+
+  /**
+   * Asks the server which devices crossed the offline timeout and announces
+   * each new outage once. Safe to call repeatedly.
+   */
+  telegramSweep: async (): Promise<{ checked: number; delivered: number; skipped: number }> => {
+    try {
+      return await callTelegram<{ checked: number; delivered: number; skipped: number }>({ action: 'sweep' });
+    } catch {
+      return { checked: 0, delivered: 0, skipped: 0 };
+    }
+  },
+
   // ========================================================================
   // Simulation
   // ========================================================================
@@ -1317,28 +1390,30 @@ export const api = {
     ]);
 
     const simDevice = deviceRes.data?.[0];
-    const enabled = obj.simulationEnabled === 'true';
+    const enabled = asFlag(obj.simulationEnabled);
     const availableModes = ['NORMAL', 'RAMP_UP', 'WARNING', 'CRITICAL', 'SPIKE', 'RECOVERY'];
 
     return {
       enabled,
       running: enabled,
-      disconnected: obj.simulationDisconnected === 'true',
-      mode: obj.simulationMode || 'NORMAL',
-      scenario: obj.simulationScenario || 'NORMAL',
+      disconnected: asFlag(obj.simulationDisconnected),
+      mode: asText(obj.simulationMode) || 'NORMAL',
+      scenario: asText(obj.simulationScenario) || 'NORMAL',
       deviceId: simDevice?.id ?? '',
       deviceIdentifier: simDevice?.device_identifier ?? '',
       deviceStatus: (simDevice?.status as 'ONLINE' | 'OFFLINE') ?? 'OFFLINE',
-      intervalMs: Number(obj.simulationIntervalMs ?? 2000),
+      intervalMs: asNumber(obj.simulationIntervalMs, 2000),
       lastTickAt: lastReadingRes.data?.[0]?.timestamp ?? null,
       availableModes,
-      dataMode: obj.dataMode === 'SIMULATION' ? 'SIMULATION' : 'REALTIME',
+      dataMode: asText(obj.dataMode) === 'SIMULATION' ? 'SIMULATION' : 'REALTIME',
     };
   },
 
   simulationStart: async (mode: string): Promise<SimulationStatus> => {
     await supabase.from('system_settings').upsert([
       { setting_key: 'simulationEnabled', setting_value: 'true' },
+      // Starting the bench means the dashboard must show simulated data.
+      { setting_key: 'dataMode', setting_value: 'SIMULATION' },
       { setting_key: 'simulationMode', setting_value: mode },
       { setting_key: 'simulationScenario', setting_value: mode },
       { setting_key: 'simulationDisconnected', setting_value: 'false' },

@@ -190,6 +190,10 @@ insert into system_settings (setting_key, setting_value) values
     ('telegramCooldownSeconds', '300'::jsonb),
     ('telegramNotifyRecovery', 'true'::jsonb),
     ('telegramNotifyDeviceOffline', 'true'::jsonb),
+    ('telegramNotifySimulated', 'false'::jsonb),
+    ('simulationEnabled', 'false'::jsonb),
+    ('dataMode', '"REALTIME"'::jsonb),
+    ('retentionDays', '30'::jsonb),
     ('telegramBotToken', '""'::jsonb),
     ('telegramChatId', '""'::jsonb)
 on conflict (setting_key) do nothing;

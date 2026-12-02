@@ -15,13 +15,17 @@ const LEADER_KEY = 'motorguard.simulation.leader';
 const LOOP_DELAY_MS = 1500;
 const LEADER_TTL_MS = 4000;
 const SETTINGS_TTL_MS = 15000;
+const SWEEP_INTERVAL_MS = 60000;
 
 /**
  * Runs the simulation engine while `simulationEnabled` is true, writing
- * synthetic readings and fault/recovery events into Supabase.
+ * synthetic readings and fault/recovery events into Supabase, and forwards every
+ * WARNING / CRITICAL / RECOVERY transition to the Telegram dispatcher. The
+ * offline sweep runs on a slower cadence and covers hardware devices too.
  *
  * The engine lives in the browser because the Express backend is gone; a
- * localStorage lease stops two open tabs from generating duplicate samples.
+ * localStorage lease stops two open tabs from generating duplicate samples (and
+ * from sending duplicate alerts).
  */
 export function useSimulationEngine(): void {
   const valueRef = useRef(1200);
@@ -32,6 +36,7 @@ export function useSimulationEngine(): void {
   const intervalRef = useRef(2000);
   const settingsAtRef = useRef(0);
   const claimRef = useRef(0);
+  const sweepAtRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -57,6 +62,14 @@ export function useSimulationEngine(): void {
       if (!claimLeadership()) return;
 
       const status = await api.simulationStatus();
+
+      // Offline detection also covers an ESP32 that stopped reporting while
+      // real-time mode is active, so it does not wait for the simulation bench.
+      if (Date.now() - sweepAtRef.current > SWEEP_INTERVAL_MS) {
+        sweepAtRef.current = Date.now();
+        void api.telegramSweep();
+      }
+
       if (!status.enabled || status.disconnected) return;
       // In real-time mode the bench must stay silent so hardware data is never mixed in.
       if (status.dataMode && status.dataMode !== 'SIMULATION') return;
@@ -97,6 +110,23 @@ export function useSimulationEngine(): void {
       valueRef.current = result.value;
       conditionRef.current = result.condition;
       lastTickRef.current = Date.now();
+
+      if (result.transition) {
+        const thresholds = thresholdsRef.current;
+        void api.telegramDispatch({
+          eventType: result.transition,
+          deviceId: device.id,
+          deviceIdentifier: device.deviceIdentifier,
+          vibrationValue: result.value,
+          thresholdValue:
+            result.transition === 'CRITICAL'
+              ? thresholds.fault
+              : result.transition === 'WARNING'
+                ? thresholds.warning
+                : thresholds.recovery,
+          source: 'SIMULATED',
+        });
+      }
     };
 
     const loop = async () => {
